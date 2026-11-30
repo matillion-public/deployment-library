@@ -46,6 +46,20 @@
   The matching AKS Terraform input is `enable_key_vault_secrets_provider` in
   `runner/azure/aks` and `modules/azure/aks`, which turns on the CSI add-on
   with secret rotation.
+- **`azure.servicePrincipal.existingSecret` and `aws.local.existingSecret`**
+  (default empty). Each names a Secret created outside the chart, in the
+  release namespace, for the Azure service principal (keys `client-id`,
+  `client-secret`, `tenant-id`) or AWS static keys (keys `aws-region`,
+  `aws-access-key-id`, `aws-secret-access-key`). When one is set the chart
+  renders no `-azure-sp` or `-aws-local` Secret respectively, skips the
+  `required` checks for the values it replaces, and points the Deployment (and
+  the NOTES aws-local message) at the named Secret. Releases that do not set
+  them render the same manifests as before. Setting one on an existing release
+  makes Helm delete the chart-owned Secret on that upgrade, so the named Secret
+  must not reuse the chart-owned name, and earlier release revisions keep the
+  old values until they leave the revision history or the credentials are
+  rotated. See "Using Secrets created outside the chart" in
+  `runner/helm/README.md`.
 
 ### Fixed
 

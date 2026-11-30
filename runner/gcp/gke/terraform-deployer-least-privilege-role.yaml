@@ -1,0 +1,39 @@
+title: Matillion runner GKE deployer (least privilege)
+description: Project-level permissions the identity that runs Terraform in runner/gcp/gke needs when the node service account, the runner service account and the runner secret creator role are pre-created and grant_node_project_roles is false.
+stage: GA
+includedPermissions:
+- compute.addresses.create
+- compute.addresses.delete
+- compute.addresses.get
+- compute.addresses.setLabels
+- compute.globalOperations.get
+- compute.instanceGroupManagers.get
+- compute.networks.create
+- compute.networks.delete
+- compute.networks.get
+- compute.networks.updatePolicy
+- compute.regionOperations.get
+- compute.routers.create
+- compute.routers.delete
+- compute.routers.get
+- compute.routers.update
+- compute.subnetworks.create
+- compute.subnetworks.delete
+- compute.subnetworks.get
+- container.clusters.create
+- container.clusters.delete
+- container.clusters.get
+- container.clusters.update
+- container.operations.get
+- secretmanager.secrets.create
+- secretmanager.secrets.delete
+- secretmanager.secrets.get
+- secretmanager.secrets.getIamPolicy
+- secretmanager.secrets.setIamPolicy
+- storage.anywhereCaches.list
+- storage.buckets.create
+- storage.buckets.delete
+- storage.buckets.get
+- storage.buckets.getIamPolicy
+- storage.buckets.setIamPolicy
+- storage.objects.list

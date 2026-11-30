@@ -160,7 +160,7 @@ the buckets used for staging and for EXTENSION_LIBRARY_LOCATION.
 {{- else if eq $credSource "static" }}
 
 NOTE: AWS credentials are long-lived access keys held in the
-{{ include "matillion-runner.fullname" . }}-aws-local secret. If these nodes carry an instance profile,
+{{ include "matillion-runner.awsLocalSecretName" . }} secret. If these nodes carry an instance profile,
 serviceAccount.credentialSource=node gives the same access with no stored secret.
 {{- end }}
 {{- if and (ne $credSource "irsa") .Values.serviceAccount.roleArn (not (hasPrefix "<" .Values.serviceAccount.roleArn)) }}
