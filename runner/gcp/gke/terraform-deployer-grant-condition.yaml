@@ -1,0 +1,9 @@
+title: Matillion runner deployer grants
+description: Limits the IAM grants the deployer can make under this binding to the roles Terraform grants on the staging bucket, the runner secret and runner_gcs_buckets.
+expression: >-
+  api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly([
+  'roles/secretmanager.secretVersionManager',
+  'roles/storage.legacyBucketReader',
+  'roles/storage.objectAdmin',
+  'roles/storage.objectViewer'
+  ])

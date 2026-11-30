@@ -75,48 +75,130 @@ gcloud auth application-default login
 gcloud auth list
 ```
 
-Required IAM roles for the Terraform runner:
-- `roles/container.admin` — GKE cluster management
-- `roles/compute.networkAdmin` — VPC and subnet management
-- `roles/iam.serviceAccountAdmin` — Service account creation
-- `roles/iam.serviceAccountKeyAdmin` — Workload Identity bindings
-- `roles/storage.admin` — GCS bucket management
-- `roles/secretmanager.admin` — Secret Manager management
-- `roles/resourcemanager.projectIamAdmin` — IAM bindings
-- `roles/iam.roleAdmin` — Custom role creation (`runner_secret_creator`)
-- `roles/iam.serviceAccountUser` (`iam.serviceAccounts.actAs`): lets the cluster and its node pools run as the node service account. The default compute service account is not used. When the module creates the node service account, that account does not exist before the first apply, so grant this role at project level. To grant it on a single account instead, pre-create the node service account (see [Pre-creating the node service account](#pre-creating-the-node-service-account)).
+The identity that runs Terraform needs one of two custom roles, created once per project by an IAM admin.
+Each role lists the permissions recorded in Cloud Audit Logs for `terraform apply`, `plan` and `destroy` on that path.
 
-#### Deploying with pre-created accounts
+#### Default role
 
-When an IAM admin pre-creates the node service account, the runner service
-account and the runner secret creator role, and the deployment sets
-`existing_node_service_account_email`,
+Create the role from [terraform-deployer-role.yaml](terraform-deployer-role.yaml) and bind it at project level:
+
+```bash
+gcloud iam roles create matillion_runner_deployer \
+  --project=<your-project-id> \
+  --file=terraform-deployer-role.yaml
+
+gcloud projects add-iam-policy-binding <your-project-id> \
+  --member=<deployer-member> \
+  --role=projects/<your-project-id>/roles/matillion_runner_deployer
+```
+
+The role holds `resourcemanager.projects.setIamPolicy` and `iam.roles.create`, so its holder can create a role and grant it, or any other role, to itself. Run as a holder of this role, granting itself `roles/iam.securityReviewer` on the project succeeded.
+
+It also holds `iam.serviceAccounts.actAs` at project level. GKE checks actAs on the node service account when it creates the cluster and the node pools. When the module creates the node service account, that account does not exist before the first apply, so actAs cannot be limited to it. To limit it to one account, pre-create the node service account (see [Pre-creating the node service account](#pre-creating-the-node-service-account)).
+
+Deployers that already hold the nine predefined roles this README listed before (`roles/container.admin`, `roles/compute.networkAdmin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountKeyAdmin`, `roles/storage.admin`, `roles/secretmanager.admin`, `roles/resourcemanager.projectIamAdmin`, `roles/iam.roleAdmin`, `roles/iam.serviceAccountUser`) keep working. The default role was measured with a deployer holding those roles, so they cover every permission in it.
+
+#### Least-privilege role
+
+When an IAM admin pre-creates the
+[node service account](#pre-creating-the-node-service-account), the
+[runner service account](#pre-creating-the-runner-service-account) and the
+[runner secret creator role](#pre-creating-the-runner-secret-creator-role), and
+the deployment sets `existing_node_service_account_email`,
 `existing_runner_workload_service_account_email`,
 `existing_runner_secret_creator_role_id` and `grant_node_project_roles = false`,
 Terraform makes no project-level IAM change. The deployer then needs:
 
-- on the project: `roles/container.admin`, `roles/compute.networkAdmin`,
-  `roles/storage.admin` and `roles/secretmanager.admin`;
+- on the project: the role from
+  [terraform-deployer-least-privilege-role.yaml](terraform-deployer-least-privilege-role.yaml),
+  bound with the condition in
+  [terraform-deployer-grant-condition.yaml](terraform-deployer-grant-condition.yaml):
+
+  ```bash
+  gcloud iam roles create matillion_runner_deployer_lp \
+    --project=<your-project-id> \
+    --file=terraform-deployer-least-privilege-role.yaml
+
+  gcloud projects add-iam-policy-binding <your-project-id> \
+    --member=<deployer-member> \
+    --role=projects/<your-project-id>/roles/matillion_runner_deployer_lp \
+    --condition-from-file=terraform-deployer-grant-condition.yaml
+  ```
+
 - on the node service account only: `roles/iam.serviceAccountUser`;
 - on the runner service account only: a role holding
   `iam.serviceAccounts.getIamPolicy` and `iam.serviceAccounts.setIamPolicy`
   (for example `roles/iam.serviceAccountAdmin`), to add the Workload Identity
   members.
 
-The deployer needs none of `roles/iam.serviceAccountAdmin`,
-`roles/iam.serviceAccountKeyAdmin`, `roles/resourcemanager.projectIamAdmin`,
-`roles/iam.roleAdmin` or `roles/iam.serviceAccountUser` at project level.
+`terraform apply`, `plan` and `destroy` succeed with the role bound under the
+condition. What the deployer can and cannot do with these grants, measured by
+running each command as the deployer after an apply:
+
+- The role holds no `iam.*` and no `resourcemanager.projects.*` permission.
+  Adding a project IAM binding was denied for missing
+  `resourcemanager.projects.getIamPolicy`, and creating a custom role was
+  denied. The project IAM policy is protected by the missing permissions, not
+  by the condition.
+- The role holds `storage.buckets.setIamPolicy` and
+  `secretmanager.secrets.setIamPolicy` for every bucket and secret in the
+  project. The condition applies to both: granting `roles/secretmanager.admin`
+  on the runner secret and `roles/storage.admin` on the staging bucket were
+  denied, and granting `roles/secretmanager.secretVersionManager` on the secret
+  and `roles/storage.objectViewer` on the bucket succeeded. The deployer can
+  grant the four roles the condition lists, to any member, on any bucket or
+  secret in the project.
+- The grant on the runner service account has no condition. With
+  `roles/iam.serviceAccountAdmin` on that account, the deployer granted itself
+  `roles/iam.serviceAccountTokenCreator` on it, and can then act as the runner
+  service account and use its project roles (including
+  `roles/secretmanager.secretAccessor`). The same grant on the node service
+  account was denied.
+- The deployer can fetch cluster credentials, but cannot create pods or
+  Kubernetes service accounts in the `matillion` namespace
+  (`kubectl auth can-i` returned `no` for both).
 
 Two inputs still need more:
 
 - `additional_gcp_projects`: Terraform grants the runner service account roles
   in each listed project, so the deployer needs
+  `resourcemanager.projects.getIamPolicy` and
   `resourcemanager.projects.setIamPolicy` (for example
-  `roles/resourcemanager.projectIamAdmin`) in each of those projects.
+  `roles/resourcemanager.projectIamAdmin`) in each of those projects. Neither
+  role covers this, because both are bound in the deployment project only.
 - `existing_runner_workload_service_account_email` without
   `existing_runner_secret_creator_role_id`: Terraform still creates its own
   secret creator role (needs `iam.roles.create`) and grants it to nobody. Set
   both.
+
+Neither role covers either:
+
+- `runner_gcs_buckets` in another project: the deployer needs
+  `storage.buckets.getIamPolicy` and `storage.buckets.setIamPolicy` there.
+- In-place updates of the custom role the module creates (`iam.roles.update`)
+  and a Terraform state backend (the GCS backend in `backend.tf` is commented
+  out). Neither was measured.
+
+#### Using an existing network
+
+With `existing_network` set and `enable_cloud_nat = false`, Terraform creates
+no VPC, subnet, Cloud Router, address or Cloud NAT, and the deployer does not
+use these 13 permissions:
+
+- `compute.addresses.create`, `compute.addresses.delete`,
+  `compute.addresses.get`, `compute.addresses.setLabels`
+- `compute.networks.create`, `compute.networks.delete`,
+  `compute.networks.updatePolicy`
+- `compute.routers.create`, `compute.routers.delete`, `compute.routers.get`,
+  `compute.routers.update`
+- `compute.subnetworks.create`, `compute.subnetworks.delete`
+
+`terraform apply`, `plan` and `destroy` succeeded with the least-privilege role
+minus these permissions. The delta was measured with the least-privilege role
+only. The address and router permissions are for Cloud NAT
+(`modules/gcp/networking/main.tf`), so with `existing_network` set and
+`enable_cloud_nat = true` keep them. Removing these permissions from either
+role is optional.
 
 ### Pre-creating the runner secret creator role
 
@@ -136,7 +218,7 @@ The deployment then sets, in `terraform.tfvars`:
 existing_runner_secret_creator_role_id = "projects/<your-project-id>/roles/matillion_runner_secret_creator"
 ```
 
-With this set, Terraform creates no custom role and grants the given role to the runner service account, so the deployer no longer needs `iam.roles.create`. It still needs to set the project IAM policy to grant the role. Restricting the deployer's `setIamPolicy` to named roles needs an IAM condition, which is covered separately.
+With this set, Terraform creates no custom role and grants the given role to the runner service account, so the deployer no longer needs `iam.roles.create`. Unless the runner service account is also pre-created, the deployer still needs to set the project IAM policy to grant the role. With the node service account, the runner service account and this role all pre-created, use the [least-privilege role](#least-privilege-role).
 
 `terraform destroy` removes the grant and leaves the pre-created role in place. Several deployments in one project can share the role.
 
@@ -520,7 +602,8 @@ existing_node_service_account_email = "runner-nodes@<project-id>.iam.gserviceacc
 
 The module then creates no node service account, and both the cluster's
 initial node pool and the runner node pool run as this account. The deployer
-needs no `roles/iam.serviceAccountUser` at project level.
+needs no `roles/iam.serviceAccountUser` at project level. See
+[Least-privilege role](#least-privilege-role).
 
 By default (`grant_node_project_roles = true`) Terraform grants this account
 `roles/logging.logWriter`, `roles/monitoring.metricWriter` and
