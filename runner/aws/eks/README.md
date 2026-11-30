@@ -712,6 +712,34 @@ The deployment policy can then allow-list three fixed ARNs. Use this statement i
 
 `<name>` is the `name` variable. The module names its three roles `<name>-eks-role-<salt>`, `<name>-fargate-pod-execution-role-<salt>` and `<name>-service-account-role-<salt>`.
 
+The complete deployment policy for this path, with the statement above in place, is published as two files: [deploy-policy-1.json](./deploy-policy-1.json) and [deploy-policy-2.json](./deploy-policy-2.json). It applies only when `dpc_policy_arn` is set. It does not allow `iam:CreatePolicy`, so a deployment that leaves `dpc_policy_arn` unset fails under it when the module creates `DataProductivityCloudAccess-<salt>`.
+
+Replace the placeholders in both files before you create the policies:
+
+- `<ACCOUNT_ID>`: the 12-digit ID of the AWS account you deploy into.
+- `<REGION>`: the region you deploy into, the same value as `region`.
+- `<NAME>`: the value of `name`. The policy scopes its statements to resources whose names start with `<NAME>-` and to resources tagged `matillion:deployment-id` with the value `<NAME>`. This configuration sets that tag from `name`. Use lower case for `name`: the log bucket name is lower-cased, and the policy's S3 statement matches `<NAME>-*` exactly.
+
+If you created the access policy under a name other than `DataProductivityCloudAccess`, change the third ARN in `IamAttachAllowListOnly` in deploy-policy-2.json to match `dpc_policy_arn`.
+
+A customer managed policy is limited to 6,144 characters, not counting whitespace. The complete policy is over that limit even before the placeholders are replaced, so it is published as two customer managed policies. Create both and attach both to the identity that runs Terraform. Each file stays under the limit for any `name` short enough for the role names this configuration creates (an IAM role name is limited to 64 characters). Check the size of each file after replacing the placeholders:
+
+```bash
+jq -c . deploy-policy-1.json | tr -d '\n' | wc -c
+jq -c . deploy-policy-2.json | tr -d '\n' | wc -c
+```
+
+The policy covers a deployment with the default inputs and `dpc_policy_arn` set. It does not cover these, so grant the extra permissions separately if you use them:
+
+- `additional_admin_principal_arns` set: the EKS access entries and access policy associations (`eks:CreateAccessEntry`, `eks:DescribeAccessEntry`, `eks:DeleteAccessEntry`, `eks:AssociateAccessPolicy`, `eks:DisassociateAccessPolicy`, `eks:ListAssociatedAccessPolicies`, and `eks:TagResource` on the access entry).
+- `enable_sqs_pipeline_trigger = true`: the SQS queues, DynamoDB table, Lambda function and event source mapping, SNS topic, CloudWatch alarms, the Lambda log group, and the managed policies attached to the adapter role.
+- `use_existing_vpc = true`: the policy allows creating subnets, route tables, NAT gateways and security groups in a VPC only when the VPC carries the `matillion:deployment-id` tag with the value `<NAME>`.
+- An S3 remote state backend (`backend.tf`): the state bucket and lock table need their own permissions.
+- Updating an existing deployment: the policy has no `eks:UpdateAddon` and no untag actions (`ec2:DeleteTags`, `iam:UntagRole`, `eks:UntagResource`, `kms:UntagResource`, `secretsmanager:UntagResource`, `iam:UntagOpenIDConnectProvider`).
+- Opting an existing deployment in to `dpc_policy_arn`: that apply needs the extra permissions described in the opt-in note below.
+
+The policy was audited against an earlier version of this configuration, before the CoreDNS addon, the `access_config` block and the `matillion:deployment-id` tag were added. It has been checked against the resources this configuration creates, but has not yet been verified with an apply, plan and destroy of this configuration with `dpc_policy_arn` set.
+
 Deployments that do not set `dpc_policy_arn` see no plan change. When an existing deployment opts in, `terraform plan` shows `aws_iam_policy.dpc_policy[0]` (`DataProductivityCloudAccess-<salt>`) destroyed and `aws_iam_role_policy_attachment.service_account_dpc_policy` replaced, because a change of `policy_arn` forces replacement. Between the removal of the old attachment and the creation of the new one, the IRSA role has no access policy, so runner calls to S3, Secrets Manager and Redshift made with IRSA credentials can fail. Apply in a quiet period.
 
 The opt-in apply detaches and deletes the old `DataProductivityCloudAccess-<salt>` policy. Run it with a deployment policy that still allows `iam:DetachRolePolicy` on that policy and `iam:DeletePolicy`, and that also allows `iam:AttachRolePolicy` on the pre-created ARN. The `DataProductivityCloudAccess-*` pattern does not match the unsuffixed name, so add the pre-created ARN for this apply. Switch to the statement above after that apply.
