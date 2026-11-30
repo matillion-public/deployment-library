@@ -523,6 +523,54 @@ serviceAccount:
   roleArn: ""
 ```
 
+### Using Secrets created outside the chart
+
+The runner's OAuth credentials are covered in
+[OAuth credentials from a Secret you manage](#oauth-credentials-from-a-secret-you-manage).
+The two cloud credential Secrets the chart builds from values can also be
+Secrets you create in the release namespace before installing, which keeps the
+values out of the Helm release record and `helm get values`:
+
+| Value | Replaces | Keys the Secret must hold |
+|-------|----------|---------------------------|
+| `azure.servicePrincipal.existingSecret` | `azure.servicePrincipal.clientId`, `clientSecret`, `tenantId` (only when `servicePrincipal.enabled` is true) | `client-id`, `client-secret`, `tenant-id` |
+| `aws.local.existingSecret` | `aws.local.accessKeyId`, `secretAccessKey` (only when the credential source is `static`) | `aws-region`, `aws-access-key-id`, `aws-secret-access-key` |
+
+When one is set the chart renders no `<fullname>-azure-sp` or
+`<fullname>-aws-local` Secret respectively, skips the `required` checks for the
+values it replaces, and points the Deployment at the named Secret. The Secret
+must exist before the pods start; if it is missing the pod stays in
+`CreateContainerConfigError`.
+
+```bash
+# Azure service principal: add --set azure.servicePrincipal.existingSecret=matillion-runner-azure-credentials
+kubectl create secret generic matillion-runner-azure-credentials -n matillion \
+  --from-literal=client-id="$AZURE_CLIENT_ID" \
+  --from-literal=client-secret="$AZURE_CLIENT_SECRET" \
+  --from-literal=tenant-id="$AZURE_TENANT_ID"
+
+# AWS static keys: add --set aws.local.existingSecret=matillion-runner-aws-credentials
+kubectl create secret generic matillion-runner-aws-credentials -n matillion \
+  --from-literal=aws-region="$AWS_REGION" \
+  --from-literal=aws-access-key-id="$AWS_ACCESS_KEY_ID" \
+  --from-literal=aws-secret-access-key="$AWS_SECRET_ACCESS_KEY"
+```
+
+Notes:
+
+- Do not give the Secret the chart-owned name (`<fullname>-azure-sp` or
+  `<fullname>-aws-local`; `matillion-runner-azure-sp` and so on for the default
+  release name). When a release switches to `existingSecret`, Helm deletes the
+  chart-owned Secret, so a Secret with that name is either rejected when you
+  create it or deleted by the upgrade.
+- Switching an existing release removes the chart-owned Secret on that upgrade,
+  but earlier release revisions (Secrets `sh.helm.release.v1.<release>.v<N>`)
+  still hold the old values until they leave the revision history
+  (`--history-max`, default 10) or the credentials are rotated. Rotate the
+  credentials if that matters.
+- `--reuse-values` carries the old inline secret values into new revisions.
+  Remove them from your values when you switch.
+
 ### Optional Configuration
 
 | Parameter | Description | Default |
@@ -1073,6 +1121,7 @@ aws:
     secretAccessKey: "your-secret-access-key"
 # Note: serviceAccount.roleArn is not needed when using local credentials
 ```
+To keep the keys out of the values, see [Using Secrets created outside the chart](#using-secrets-created-outside-the-chart).
 
 #### Azure AKS with Workload Identity
 ```yaml
@@ -1091,6 +1140,7 @@ azure:
     clientSecret: "your-service-principal-secret"
     tenantId: "your-azure-tenant-id"
 ```
+To keep the secret out of the values, see [Using Secrets created outside the chart](#using-secrets-created-outside-the-chart).
 
 #### GCP GKE with Workload Identity
 ```yaml

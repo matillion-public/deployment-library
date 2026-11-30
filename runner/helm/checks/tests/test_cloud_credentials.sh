@@ -288,6 +288,104 @@ CURLEOF
     chmod +x "${mock_env}/bin/curl"
 }
 
+base64url() {
+    printf '%s' "$1" | base64 | tr -d '=\n' | tr '/+' '_-'
+}
+
+# Writes a JWT-shaped token file with the given "sub" claim and no trailing newline.
+# The signature marker lets tests assert the token is never printed or put on argv.
+write_fake_jwt() {
+    local path="$1"
+    local sub="$2"
+    mkdir -p "$(dirname "$path")"
+    printf '%s.%s.FAKE-SIGNATURE-SHOULD-NOT-APPEAR' \
+        "$(base64url '{"alg":"RS256"}')" \
+        "$(base64url "{\"sub\":\"${sub}\",\"aud\":\"sts.amazonaws.com\"}")" > "$path"
+}
+
+# Mock curl for the AWS STS and Microsoft Entra token exchanges.
+# $1 = mock env dir, $2 = substring of the token URL, $3 = HTTP status it returns,
+# $4 = response body for a non-200 status
+# A 200 body holds FAKE-SECRET-SHOULD-NOT-APPEAR, so a check that prints it fails the
+# "not contains FAKE-SECRET" assertions. TOKEN-ON-ARGV and TOKEN-NOT-SENT-FROM-FILE mark
+# a token passed on the command line, or not sent with --data-urlencode <field>@<file>.
+write_mock_token_curl() {
+    local mock_env="$1"
+    printf '%s' "$2" > "${mock_env}/token_host"
+    printf '%s' "$3" > "${mock_env}/token_status"
+    printf '%s' "${4:-}" > "${mock_env}/token_error_body"
+
+    {
+        printf '#!/usr/bin/env bash\ncfg=%q\n' "$mock_env"
+        cat <<'CURLEOF'
+has_w=false
+token_from_file=false
+posts_form=false
+prev=""
+for arg in "$@"; do
+    [[ "$arg" == *FAKE-SIGNATURE* ]] && { echo "TOKEN-ON-ARGV"; exit 0; }
+    [[ "$arg" == "-w" ]] && has_w=true
+    if [[ "$prev" == "--data-urlencode" ]]; then
+        posts_form=true
+        case "$arg" in
+            WebIdentityToken@*|client_assertion@*) [[ -f "${arg#*@}" ]] && token_from_file=true ;;
+        esac
+    fi
+    prev="$arg"
+done
+url="${*: -1}"
+host="$(cat "${cfg}/token_host")"
+status="$(cat "${cfg}/token_status")"
+if [[ "$url" == *"$host"* ]]; then
+    [[ "$token_from_file" == false ]] && echo "TOKEN-NOT-SENT-FROM-FILE"
+    case "$status" in
+        200)
+            if [[ "$url" == *amazonaws.com* ]]; then
+                printf '<AssumeRoleWithWebIdentityResponse><Credentials><SecretAccessKey>FAKE-SECRET-SHOULD-NOT-APPEAR</SecretAccessKey></Credentials></AssumeRoleWithWebIdentityResponse>\n200'
+            else
+                printf '{"token_type":"Bearer","access_token":"FAKE-SECRET-SHOULD-NOT-APPEAR"}\n200'
+            fi
+            ;;
+        000)
+            printf '\n000'
+            exit 7
+            ;;
+        *)
+            cat "${cfg}/token_error_body"
+            printf '\n%s' "$status"
+            ;;
+    esac
+elif [[ "$posts_form" == true ]]; then
+    # A token request to any other host is unreachable, so a wrong endpoint cannot pass.
+    printf '\n000'
+    exit 7
+else
+    [[ "$has_w" == true ]] && printf '200'
+fi
+exit 0
+CURLEOF
+    } > "${mock_env}/bin/curl"
+    chmod +x "${mock_env}/bin/curl"
+}
+
+# Mock wget that refuses (exit 8) any --post-file request, after checking the posted body
+# holds the token and the token is not on argv. Other requests succeed.
+write_mock_token_wget() {
+    local mock_env="$1"
+    cat > "${mock_env}/bin/wget" <<'WGETEOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    [[ "$arg" == *FAKE-SIGNATURE* ]] && { echo "TOKEN-ON-ARGV"; exit 0; }
+    if [[ "$arg" == --post-file=* ]]; then
+        grep -q 'FAKE-SIGNATURE' "${arg#--post-file=}" || echo "TOKEN-NOT-SENT-FROM-FILE"
+        exit 8
+    fi
+done
+exit 0
+WGETEOF
+    chmod +x "${mock_env}/bin/wget"
+}
+
 # Builds \$1/nocurl: symlinks to every executable in /usr/bin and /bin except curl and wget,
 # so a PATH of "\$1/bin:\$1/nocurl" hides the host's curl and wget.
 write_path_without_curl_or_wget() {
@@ -589,12 +687,10 @@ assert_output_not_contains "$OUTPUT" \
 echo ""
 echo "  --- In-Pod: AWS Tests ---"
 
-# --- Test: AWS IRSA happy path (token file exists) → PASS ---
+# --- Test: AWS IRSA, STS accepts the token (HTTP 200) → PASS ---
 MOCK_ENV=$(setup_inpod_mock_env)
-# Create a fake token file
-mkdir -p "${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount"
-echo "fake-token" > "${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
-TOKEN_PATH="${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_mock_token_curl "$MOCK_ENV" "sts.eu-west-1.amazonaws.com" 200
 
 OUTPUT=$(
     PATH="${MOCK_ENV}/bin:/usr/bin:/bin" \
@@ -607,14 +703,236 @@ OUTPUT=$(
     FORCE_COLOR=0 \
     CLOUD_PROVIDER="AWS" \
     AWS_ROLE_ARN="arn:aws:iam::123456789012:role/test-role" \
-    AWS_WEB_IDENTITY_TOKEN_FILE="${TOKEN_PATH}" \
+    AWS_WEB_IDENTITY_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" \
+    AWS_REGION="eu-west-1" \
     bash "$IN_POD_CHECK" 2>&1
 ) || true
 rm -rf "$MOCK_ENV"
 
 assert_output_contains "$OUTPUT" \
-    "IRSA credentials present\|IRSA.*token file exists" \
-    "AWS IRSA happy path → PASS"
+    "STS accepted the IRSA token" \
+    "AWS IRSA STS 200 → PASS"
+
+assert_output_not_contains "$OUTPUT" \
+    "FAKE-SECRET" \
+    "AWS IRSA STS 200 → response body not printed"
+
+assert_output_not_contains "$OUTPUT" \
+    "FAKE-SIGNATURE" \
+    "AWS IRSA STS 200 → token not printed"
+
+assert_output_not_contains "$OUTPUT" \
+    "TOKEN-ON-ARGV" \
+    "AWS IRSA STS 200 → token not on the curl command line"
+
+assert_output_not_contains "$OUTPUT" \
+    "TOKEN-NOT-SENT-FROM-FILE" \
+    "AWS IRSA STS 200 → token sent from the file"
+
+# --- Test: AWS IRSA without AWS_REGION uses the global STS endpoint → PASS ---
+MOCK_ENV=$(setup_inpod_mock_env)
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_mock_token_curl "$MOCK_ENV" "sts.amazonaws.com/" 200
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:/usr/bin:/bin" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AWS" \
+    AWS_ROLE_ARN="arn:aws:iam::123456789012:role/test-role" \
+    AWS_WEB_IDENTITY_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" \
+    AWS_REGION="" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "STS accepted the IRSA token" \
+    "AWS IRSA no region → global STS endpoint, PASS"
+
+# --- Test: AWS IRSA, STS denies the token (HTTP 403 AccessDenied) → FAIL ---
+MOCK_ENV=$(setup_inpod_mock_env)
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_mock_token_curl "$MOCK_ENV" "sts.eu-west-1.amazonaws.com" 403 \
+    '<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>Not authorized</Message></Error></ErrorResponse>'
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:/usr/bin:/bin" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AWS" \
+    AWS_ROLE_ARN="arn:aws:iam::123456789012:role/test-role" \
+    AWS_WEB_IDENTITY_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" \
+    AWS_REGION="eu-west-1" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "refused the IRSA token (HTTP 403 AccessDenied)" \
+    "AWS IRSA STS 403 → FAIL with the error code"
+
+assert_output_contains "$OUTPUT" \
+    "system:serviceaccount:matillion:matillion-runner-sa" \
+    "AWS IRSA STS 403 → names the subject from the token"
+
+assert_output_contains "$OUTPUT" \
+    "arn:aws:iam::123456789012:role/test-role" \
+    "AWS IRSA STS 403 → names the role ARN"
+
+assert_output_contains "$OUTPUT" \
+    "RESULT: FAIL" \
+    "AWS IRSA STS 403 → overall FAIL"
+
+assert_output_not_contains "$OUTPUT" \
+    "Not authorized" \
+    "AWS IRSA STS 403 → error message not printed"
+
+assert_output_not_contains "$OUTPUT" \
+    "FAKE-SIGNATURE" \
+    "AWS IRSA STS 403 → token not printed"
+
+assert_output_not_contains "$OUTPUT" \
+    "TOKEN-ON-ARGV" \
+    "AWS IRSA STS 403 → token not on the curl command line"
+
+# --- Test: AWS IRSA, token not decodable → subject placeholder in the FAIL ---
+MOCK_ENV=$(setup_inpod_mock_env)
+mkdir -p "${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount"
+printf 'not-a-jwt' > "${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
+write_mock_token_curl "$MOCK_ENV" "sts.eu-west-1.amazonaws.com" 400 \
+    '<ErrorResponse><Error><Code>InvalidIdentityToken</Code></Error></ErrorResponse>'
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:/usr/bin:/bin" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AWS" \
+    AWS_ROLE_ARN="arn:aws:iam::123456789012:role/test-role" \
+    AWS_WEB_IDENTITY_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" \
+    AWS_REGION="eu-west-1" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "HTTP 400 InvalidIdentityToken" \
+    "AWS IRSA undecodable token → FAIL with the error code"
+
+assert_output_contains "$OUTPUT" \
+    "system:serviceaccount:<namespace>:<serviceaccount>" \
+    "AWS IRSA undecodable token → subject placeholder"
+
+# --- Test: AWS IRSA, STS unreachable (HTTP 000) → WARN ---
+MOCK_ENV=$(setup_inpod_mock_env)
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_mock_token_curl "$MOCK_ENV" "sts.eu-west-1.amazonaws.com" 000
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:/usr/bin:/bin" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AWS" \
+    AWS_ROLE_ARN="arn:aws:iam::123456789012:role/test-role" \
+    AWS_WEB_IDENTITY_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" \
+    AWS_REGION="eu-west-1" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "\[WARN\] AWS STS not reachable" \
+    "AWS IRSA STS unreachable → WARN"
+
+assert_output_not_contains "$OUTPUT" \
+    "refused the IRSA token" \
+    "AWS IRSA STS unreachable → no FAIL from the exchange"
+
+# --- Test: AWS IRSA with wget only, STS refuses the token → FAIL ---
+MOCK_ENV=$(setup_inpod_mock_env)
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_path_without_curl_or_wget "$MOCK_ENV"
+write_mock_token_wget "$MOCK_ENV"
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:${MOCK_ENV}/nocurl" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AWS" \
+    AWS_ROLE_ARN="arn:aws:iam::123456789012:role/test-role" \
+    AWS_WEB_IDENTITY_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" \
+    AWS_REGION="eu-west-1" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+LEFTOVER_BODY_FILES=$(find "${MOCK_ENV}/tmp" -name 'mtln-check.*' | wc -l | tr -d ' ')
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "refused the IRSA token (HTTP non-200 (wget))" \
+    "AWS IRSA wget only, token refused → FAIL"
+
+assert_output_not_contains "$OUTPUT" \
+    "TOKEN-ON-ARGV\|TOKEN-NOT-SENT-FROM-FILE\|FAKE-SIGNATURE" \
+    "AWS IRSA wget only → token posted from the body file, not argv"
+
+assert_output_contains "body files left: ${LEFTOVER_BODY_FILES}" \
+    "body files left: 0$" \
+    "AWS IRSA wget only → body file removed"
+
+# --- Test: AWS IRSA with neither curl nor wget → WARN ---
+MOCK_ENV=$(setup_inpod_mock_env)
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_path_without_curl_or_wget "$MOCK_ENV"
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:${MOCK_ENV}/nocurl" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AWS" \
+    AWS_ROLE_ARN="arn:aws:iam::123456789012:role/test-role" \
+    AWS_WEB_IDENTITY_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/eks.amazonaws.com/serviceaccount/token" \
+    AWS_REGION="eu-west-1" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "\[WARN\] AWS: no curl or wget" \
+    "AWS IRSA no curl or wget → WARN"
+
+assert_output_not_contains "$OUTPUT" \
+    "accepted" \
+    "AWS IRSA no curl or wget → no token result"
 
 # --- Test: AWS IRSA token file missing → FAIL ---
 MOCK_ENV=$(setup_inpod_mock_env)
@@ -686,11 +1004,10 @@ assert_output_contains "$OUTPUT" \
 echo ""
 echo "  --- In-Pod: Azure Tests ---"
 
-# --- Test: Azure WI happy path → PASS ---
+# --- Test: Azure WI, Entra accepts the token (HTTP 200) → PASS ---
 MOCK_ENV=$(setup_inpod_mock_env)
-mkdir -p "${MOCK_ENV}/var/run/secrets/azure/tokens"
-echo "fake-azure-token" > "${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token"
-AZ_TOKEN_PATH="${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token"
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_mock_token_curl "$MOCK_ENV" "login.microsoftonline.com/aaaa1111-2222-3333-4444-555566667777/oauth2/v2.0/token" 200
 
 OUTPUT=$(
     PATH="${MOCK_ENV}/bin:/usr/bin:/bin" \
@@ -702,16 +1019,207 @@ OUTPUT=$(
     AGENT_ID="test-agent-456" \
     FORCE_COLOR=0 \
     CLOUD_PROVIDER="AZURE" \
-    AZURE_FEDERATED_TOKEN_FILE="${AZ_TOKEN_PATH}" \
+    AZURE_FEDERATED_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" \
     AZURE_CLIENT_ID="abcd1234-5678-90ab-cdef-1234567890ab" \
     AZURE_TENANT_ID="aaaa1111-2222-3333-4444-555566667777" \
+    AZURE_AUTHORITY_HOST="https://login.microsoftonline.com/" \
     bash "$IN_POD_CHECK" 2>&1
 ) || true
 rm -rf "$MOCK_ENV"
 
 assert_output_contains "$OUTPUT" \
-    "Workload Identity credentials present" \
-    "Azure WI happy path → PASS"
+    "Entra accepted the federated token" \
+    "Azure WI Entra 200 → PASS"
+
+assert_output_not_contains "$OUTPUT" \
+    "FAKE-SECRET" \
+    "Azure WI Entra 200 → response body not printed"
+
+assert_output_not_contains "$OUTPUT" \
+    "FAKE-SIGNATURE" \
+    "Azure WI Entra 200 → token not printed"
+
+assert_output_not_contains "$OUTPUT" \
+    "TOKEN-ON-ARGV" \
+    "Azure WI Entra 200 → token not on the curl command line"
+
+assert_output_not_contains "$OUTPUT" \
+    "TOKEN-NOT-SENT-FROM-FILE" \
+    "Azure WI Entra 200 → token sent from the file"
+
+# --- Test: Azure WI without AZURE_AUTHORITY_HOST uses the public authority → PASS ---
+MOCK_ENV=$(setup_inpod_mock_env)
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_mock_token_curl "$MOCK_ENV" "login.microsoftonline.com/aaaa1111-2222-3333-4444-555566667777/oauth2/v2.0/token" 200
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:/usr/bin:/bin" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AZURE" \
+    AZURE_FEDERATED_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" \
+    AZURE_CLIENT_ID="abcd1234-5678-90ab-cdef-1234567890ab" \
+    AZURE_TENANT_ID="aaaa1111-2222-3333-4444-555566667777" \
+    AZURE_AUTHORITY_HOST="" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "Entra accepted the federated token" \
+    "Azure WI no authority host → default authority, PASS"
+
+# --- Test: Azure WI, Entra denies the token (HTTP 400 AADSTS70021) → FAIL ---
+MOCK_ENV=$(setup_inpod_mock_env)
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_mock_token_curl "$MOCK_ENV" "login.microsoftonline.com/aaaa1111-2222-3333-4444-555566667777/oauth2/v2.0/token" 400 \
+    '{"error":"invalid_client","error_description":"AADSTS70021: No matching federated identity record found for presented assertion subject '"'"'SUBJECT-SHOULD-NOT-APPEAR'"'"'.","error_codes":[70021]}'
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:/usr/bin:/bin" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AZURE" \
+    AZURE_FEDERATED_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" \
+    AZURE_CLIENT_ID="abcd1234-5678-90ab-cdef-1234567890ab" \
+    AZURE_TENANT_ID="aaaa1111-2222-3333-4444-555566667777" \
+    AZURE_AUTHORITY_HOST="https://login.microsoftonline.com/" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "refused the federated token (HTTP 400 AADSTS70021)" \
+    "Azure WI Entra 400 → FAIL with the AADSTS code"
+
+assert_output_contains "$OUTPUT" \
+    "system:serviceaccount:matillion:matillion-runner-sa" \
+    "Azure WI Entra 400 → names the subject from the token"
+
+assert_output_contains "$OUTPUT" \
+    "abcd1234-5678-90ab-cdef-1234567890ab" \
+    "Azure WI Entra 400 → names the client ID"
+
+assert_output_contains "$OUTPUT" \
+    "RESULT: FAIL" \
+    "Azure WI Entra 400 → overall FAIL"
+
+assert_output_not_contains "$OUTPUT" \
+    "SUBJECT-SHOULD-NOT-APPEAR" \
+    "Azure WI Entra 400 → error_description not printed"
+
+assert_output_not_contains "$OUTPUT" \
+    "FAKE-SIGNATURE" \
+    "Azure WI Entra 400 → token not printed"
+
+assert_output_not_contains "$OUTPUT" \
+    "TOKEN-ON-ARGV" \
+    "Azure WI Entra 400 → token not on the curl command line"
+
+# --- Test: Azure WI, Entra unreachable (HTTP 000) → WARN ---
+MOCK_ENV=$(setup_inpod_mock_env)
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_mock_token_curl "$MOCK_ENV" "login.microsoftonline.com/aaaa1111-2222-3333-4444-555566667777/oauth2/v2.0/token" 000
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:/usr/bin:/bin" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AZURE" \
+    AZURE_FEDERATED_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" \
+    AZURE_CLIENT_ID="abcd1234-5678-90ab-cdef-1234567890ab" \
+    AZURE_TENANT_ID="aaaa1111-2222-3333-4444-555566667777" \
+    AZURE_AUTHORITY_HOST="https://login.microsoftonline.com/" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "\[WARN\] Microsoft Entra not reachable" \
+    "Azure WI Entra unreachable → WARN"
+
+assert_output_not_contains "$OUTPUT" \
+    "refused the federated token" \
+    "Azure WI Entra unreachable → no FAIL from the exchange"
+
+# --- Test: Azure WI with wget only, Entra refuses the token → FAIL ---
+MOCK_ENV=$(setup_inpod_mock_env)
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_path_without_curl_or_wget "$MOCK_ENV"
+write_mock_token_wget "$MOCK_ENV"
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:${MOCK_ENV}/nocurl" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AZURE" \
+    AZURE_FEDERATED_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" \
+    AZURE_CLIENT_ID="abcd1234-5678-90ab-cdef-1234567890ab" \
+    AZURE_TENANT_ID="aaaa1111-2222-3333-4444-555566667777" \
+    AZURE_AUTHORITY_HOST="https://login.microsoftonline.com/" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+LEFTOVER_BODY_FILES=$(find "${MOCK_ENV}/tmp" -name 'mtln-check.*' | wc -l | tr -d ' ')
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "refused the federated token (HTTP non-200 (wget))" \
+    "Azure WI wget only, token refused → FAIL"
+
+assert_output_not_contains "$OUTPUT" \
+    "TOKEN-ON-ARGV\|TOKEN-NOT-SENT-FROM-FILE\|FAKE-SIGNATURE" \
+    "Azure WI wget only → token posted from the body file, not argv"
+
+assert_output_contains "body files left: ${LEFTOVER_BODY_FILES}" \
+    "body files left: 0$" \
+    "Azure WI wget only → body file removed"
+
+# --- Test: Azure WI with neither curl nor wget → WARN ---
+MOCK_ENV=$(setup_inpod_mock_env)
+write_fake_jwt "${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" "system:serviceaccount:matillion:matillion-runner-sa"
+write_path_without_curl_or_wget "$MOCK_ENV"
+
+OUTPUT=$(
+    PATH="${MOCK_ENV}/bin:${MOCK_ENV}/nocurl" \
+    TMPDIR="${MOCK_ENV}/tmp" \
+    HOME="${MOCK_ENV}/home/agentuser" \
+    MTLN_EMERALD_WORKING_DIR="${MOCK_ENV}/home/agentuser" \
+    MATILLION_REGION="eu1" \
+    ACCOUNT_ID="test-account-123" \
+    AGENT_ID="test-agent-456" \
+    FORCE_COLOR=0 \
+    CLOUD_PROVIDER="AZURE" \
+    AZURE_FEDERATED_TOKEN_FILE="${MOCK_ENV}/var/run/secrets/azure/tokens/azure-identity-token" \
+    AZURE_CLIENT_ID="abcd1234-5678-90ab-cdef-1234567890ab" \
+    AZURE_TENANT_ID="aaaa1111-2222-3333-4444-555566667777" \
+    AZURE_AUTHORITY_HOST="https://login.microsoftonline.com/" \
+    bash "$IN_POD_CHECK" 2>&1
+) || true
+rm -rf "$MOCK_ENV"
+
+assert_output_contains "$OUTPUT" \
+    "\[WARN\] Azure: no curl or wget" \
+    "Azure WI no curl or wget → WARN"
 
 # --- Test: Azure WI token missing → FAIL ---
 MOCK_ENV=$(setup_inpod_mock_env)

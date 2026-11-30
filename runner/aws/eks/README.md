@@ -121,7 +121,7 @@ authorized_ip_ranges  = ["203.0.113.10/32"]  # Replace with your own CIDR blocks
 # Networking Configuration
 use_existing_vpc      = false
 existing_vpc_id       = ""
-cidr_block           = "10.0.0.0/16"
+cidr_block           = "10.0.0.0/16"  # Required. Use "172.5.0.0/16" for deployments created before DPC-59974 that never set it
 use_existing_subnet   = false
 existing_subnet_ids   = []
 
@@ -278,6 +278,7 @@ authorized_ip_ranges  = ["10.0.0.0/8", "172.16.0.0/12"]
 use_existing_vpc      = true
 existing_vpc_id       = "vpc-12345678"
 use_existing_subnet   = true
+cidr_block            = "10.0.0.0/16"  # Required but not used with an existing VPC
 
 # CRITICAL: These MUST be private subnets with NAT gateway access for Fargate
 existing_subnet_ids   = [
@@ -314,7 +315,7 @@ aws ec2 describe-route-tables --route-table-ids $ROUTE_TABLE_ID \
 use_existing_vpc      = true
 existing_vpc_id       = "vpc-12345678"
 use_existing_subnet   = false
-cidr_block           = "10.0.0.0/16"  # Should match existing VPC CIDR
+cidr_block           = "10.0.0.0/16"  # Required but not used: subnets are carved from the existing VPC's CIDR
 
 # Terraform will create within the existing VPC:
 # - 2 public subnets with Internet Gateway access
@@ -350,17 +351,27 @@ VPC (10.0.0.0/16)
 └── Private Subnet 2 (10.0.3.0/24) → NAT Gateway 2 (for Fargate)
 ```
 
-#### Upgrading deployments that used the default `cidr_block`
+#### Upgrading deployments that did not set `cidr_block`
 
-The default `cidr_block` changed from `172.5.0.0/16` to `10.0.0.0/16`. `172.5.0.0/16` is not RFC 1918 private address space.
+`cidr_block` has no default. Releases before DPC-59974 defaulted it to `172.5.0.0/16`, DPC-59974 changed the default to `10.0.0.0/16`, and this release removes the default.
 
-A VPC CIDR cannot be changed in place. A deployment with `use_existing_vpc = false` that relied on the old default has `172.5.0.0/16` in state, and applying with the new default plans a VPC replacement that destroys the whole deployment. Before upgrading, set the old value explicitly:
+A deployment that never set `cidr_block` now fails at plan with `Error: No value for required variable` for `cidr_block`. Nothing is created, changed or destroyed.
+
+A deployment with `use_existing_vpc = false` must set the value its VPC was created with. For deployments created before DPC-59974 that is the old default:
 
 ```hcl
 cidr_block = "172.5.0.0/16"
 ```
 
-Confirm `terraform plan` shows no change to `aws_vpc` before applying. Deployments that already set `cidr_block`, and deployments with `use_existing_vpc = true` (the VPC is not managed by this configuration), are unaffected.
+A deployment created on a release with the `10.0.0.0/16` default sets `cidr_block = "10.0.0.0/16"`. If unsure, read the `cidr_block` field of the VPC in state:
+
+```bash
+terraform state show 'module.deployment.aws_vpc.main_vpc[0]'
+```
+
+Confirm `terraform plan` shows no change to `aws_vpc` before applying. A VPC CIDR cannot be changed in place, so setting a different value replaces the VPC and everything in it.
+
+Deployments with `use_existing_vpc = true` also get the error, because the input is required in both modes, but the value is not used. Set any valid CIDR block, conventionally the existing VPC's CIDR.
 
 `10.0.0.0/16` is a common VPC range. For a new deployment that will be peered or attached to a Transit Gateway, set `cidr_block` to a range that does not overlap the networks it connects to.
 
@@ -711,6 +722,34 @@ The deployment policy can then allow-list three fixed ARNs. Use this statement i
 ```
 
 `<name>` is the `name` variable. The module names its three roles `<name>-eks-role-<salt>`, `<name>-fargate-pod-execution-role-<salt>` and `<name>-service-account-role-<salt>`.
+
+The complete deployment policy for this path, with the statement above in place, is published as two files: [deploy-policy-1.json](./deploy-policy-1.json) and [deploy-policy-2.json](./deploy-policy-2.json). It applies only when `dpc_policy_arn` is set. It does not allow `iam:CreatePolicy`, so a deployment that leaves `dpc_policy_arn` unset fails under it when the module creates `DataProductivityCloudAccess-<salt>`.
+
+Replace the placeholders in both files before you create the policies:
+
+- `<ACCOUNT_ID>`: the 12-digit ID of the AWS account you deploy into.
+- `<REGION>`: the region you deploy into, the same value as `region`.
+- `<NAME>`: the value of `name`. The policy scopes its statements to resources whose names start with `<NAME>-` and to resources tagged `matillion:deployment-id` with the value `<NAME>`. This configuration sets that tag from `name`. Use lower case for `name`: the log bucket name is lower-cased, and the policy's S3 statement matches `<NAME>-*` exactly.
+
+If you created the access policy under a name other than `DataProductivityCloudAccess`, change the third ARN in `IamAttachAllowListOnly` in deploy-policy-2.json to match `dpc_policy_arn`.
+
+A customer managed policy is limited to 6,144 characters, not counting whitespace. The complete policy is over that limit even before the placeholders are replaced, so it is published as two customer managed policies. Create both and attach both to the identity that runs Terraform. Each file stays under the limit for any `name` short enough for the role names this configuration creates (an IAM role name is limited to 64 characters). Check the size of each file after replacing the placeholders:
+
+```bash
+jq -c . deploy-policy-1.json | tr -d '\n' | wc -c
+jq -c . deploy-policy-2.json | tr -d '\n' | wc -c
+```
+
+The policy covers a deployment with the default inputs and `dpc_policy_arn` set. It does not cover these, so grant the extra permissions separately if you use them:
+
+- `additional_admin_principal_arns` set: the EKS access entries and access policy associations (`eks:CreateAccessEntry`, `eks:DescribeAccessEntry`, `eks:DeleteAccessEntry`, `eks:AssociateAccessPolicy`, `eks:DisassociateAccessPolicy`, `eks:ListAssociatedAccessPolicies`, and `eks:TagResource` on the access entry).
+- `enable_sqs_pipeline_trigger = true`: the SQS queues, DynamoDB table, Lambda function and event source mapping, SNS topic, CloudWatch alarms, the Lambda log group, and the managed policies attached to the adapter role.
+- `use_existing_vpc = true`: the policy allows creating subnets, route tables, NAT gateways and security groups in a VPC only when the VPC carries the `matillion:deployment-id` tag with the value `<NAME>`.
+- An S3 remote state backend (`backend.tf`): the state bucket and lock table need their own permissions.
+- Updating an existing deployment: the policy has no `eks:UpdateAddon` and no untag actions (`ec2:DeleteTags`, `iam:UntagRole`, `eks:UntagResource`, `kms:UntagResource`, `secretsmanager:UntagResource`, `iam:UntagOpenIDConnectProvider`).
+- Opting an existing deployment in to `dpc_policy_arn`: that apply needs the extra permissions described in the opt-in note below.
+
+The policy was audited against an earlier version of this configuration, before the CoreDNS addon, the `access_config` block and the `matillion:deployment-id` tag were added. It has been checked against the resources this configuration creates, but has not yet been verified with an apply, plan and destroy of this configuration with `dpc_policy_arn` set.
 
 Deployments that do not set `dpc_policy_arn` see no plan change. When an existing deployment opts in, `terraform plan` shows `aws_iam_policy.dpc_policy[0]` (`DataProductivityCloudAccess-<salt>`) destroyed and `aws_iam_role_policy_attachment.service_account_dpc_policy` replaced, because a change of `policy_arn` forces replacement. Between the removal of the old attachment and the creation of the new one, the IRSA role has no access policy, so runner calls to S3, Secrets Manager and Redshift made with IRSA credentials can fail. Apply in a quiet period.
 

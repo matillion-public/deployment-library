@@ -128,6 +128,24 @@ naming it here makes the upgrade remove the Secret the runner then reads.
 {{- end }}
 
 {{/*
+Name of the Secret holding the Azure service principal keys client-id,
+client-secret and tenant-id. azure.servicePrincipal.existingSecret names a
+Secret created outside the chart; otherwise the chart renders "<fullname>-azure-sp".
+*/}}
+{{- define "matillion-runner.azureSpSecretName" -}}
+{{- .Values.azure.servicePrincipal.existingSecret | default (printf "%s-azure-sp" (include "matillion-runner.fullname" .)) -}}
+{{- end }}
+
+{{/*
+Name of the Secret holding the AWS static keys aws-region, aws-access-key-id
+and aws-secret-access-key. aws.local.existingSecret names a Secret created
+outside the chart; otherwise the chart renders "<fullname>-aws-local".
+*/}}
+{{- define "matillion-runner.awsLocalSecretName" -}}
+{{- .Values.aws.local.existingSecret | default (printf "%s-aws-local" (include "matillion-runner.fullname" .)) -}}
+{{- end }}
+
+{{/*
 Resolve where the pods get their AWS credentials. One of:
 
   irsa    annotate the SA with eks.amazonaws.com/role-arn and let the EKS pod
