@@ -375,6 +375,14 @@ aws:
     region: ""      # AWS Region (required when local.enabled is true)
     accessKeyId: "" # AWS Access Key ID (required when local.enabled is true)
     secretAccessKey: "" # AWS Secret Access Key (required when local.enabled is true)
+    # Name of a Secret in the release namespace with keys aws-region,
+    # aws-access-key-id and aws-secret-access-key. Applies only when the
+    # credential source is static. When set, the chart renders no
+    # <fullname>-aws-local Secret and ignores accessKeyId and secretAccessKey.
+    # Must not be named <fullname>-aws-local. aws.local.region (or aws.region)
+    # is still read for the non-secret AWS_REGION/AWS_DEFAULT_REGION path, but
+    # the static path takes AWS_REGION from the Secret's aws-region key.
+    existingSecret: ""
 
 # Azure-specific configuration
 azure:
@@ -393,6 +401,11 @@ azure:
     clientId: ""    # Azure Service Principal Client ID
     clientSecret: "" # Azure Service Principal Client Secret
     tenantId: ""    # Azure Tenant ID
+    # Name of a Secret in the release namespace with keys client-id,
+    # client-secret and tenant-id. Applies only when enabled is true. When set,
+    # the chart renders no <fullname>-azure-sp Secret and ignores clientId,
+    # clientSecret and tenantId. Must not be named <fullname>-azure-sp.
+    existingSecret: ""
   # Azure's equivalent of gcp.nodeIdentity: the pod inherits the AKS node pool's
   # kubelet managed identity over IMDS. Same trade-off — node-wide rather than
   # per-workload — and the same rule: with workloadIdentity, servicePrincipal
