@@ -46,6 +46,20 @@
   The matching AKS Terraform input is `enable_key_vault_secrets_provider` in
   `runner/azure/aks` and `modules/azure/aks`, which turns on the CSI add-on
   with secret rotation.
+- **`azure.servicePrincipal.existingSecret` and `aws.local.existingSecret`**
+  (default empty). Each names a Secret created outside the chart, in the
+  release namespace, for the Azure service principal (keys `client-id`,
+  `client-secret`, `tenant-id`) or AWS static keys (keys `aws-region`,
+  `aws-access-key-id`, `aws-secret-access-key`). When one is set the chart
+  renders no `-azure-sp` or `-aws-local` Secret respectively, skips the
+  `required` checks for the values it replaces, and points the Deployment (and
+  the NOTES aws-local message) at the named Secret. Releases that do not set
+  them render the same manifests as before. Setting one on an existing release
+  makes Helm delete the chart-owned Secret on that upgrade, so the named Secret
+  must not reuse the chart-owned name, and earlier release revisions keep the
+  old values until they leave the revision history or the credentials are
+  rotated. See "Using Secrets created outside the chart" in
+  `runner/helm/README.md`.
 
 ### Fixed
 
@@ -56,6 +70,25 @@
   (`checks/pre-deployment-check.sh`) reports PASS or FAIL on GCP, and
   `checks/run-check.sh` warns when a GCP runner's ServiceAccount has no
   Workload Identity annotation.
+- The in-pod check (`checks/pre-deployment-check.sh`) now exchanges the
+  projected token on AWS (STS `AssumeRoleWithWebIdentity`) and Azure (Microsoft
+  Entra client assertion) instead of passing when the token file exists
+  (DPC-64198). It fails with the subject the IAM trust policy or federated
+  credential must match (`system:serviceaccount:<namespace>:<serviceaccount>`)
+  when the exchange is refused, and warns when STS or Entra is unreachable.
+- "Rollback" in `runner/helm/README.md` ran `helm rollback matillion-runner 1`,
+  which cannot undo a runner update while the image tag is `current` (every
+  revision renders the same image) and omitted the namespace (DPC-64256). It now
+  pins the previous version with `--set applicationImageTag=<previous version>`
+  and says how to remove the pin. The upgrade example set `image.tag`, which the
+  chart does not read; it now uses `applicationImageTag`. `helm status` gains
+  `--namespace matillion`. The section now also says how to find the previous
+  version after an unplanned update (anonymous tag listing for each registry,
+  and the `stable` track), and how a pin is lost (`-f` without
+  `--reuse-values`, or `helm rollback` to a pre-pin revision). The EKS and GKE
+  READMEs' update steps now use `applicationImageTag`, and the EKS
+  `kubectl rollout undo` steps are replaced with a pointer to the Helm README's
+  Rollback.
 
 ## 0.9.0
 

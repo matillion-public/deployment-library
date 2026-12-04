@@ -23,9 +23,13 @@ variable "existing_vpc_id" {
 }
 
 variable "cidr_block" {
-  type    = string
-  default = "10.0.0.0/16"
+  type        = string
+  description = "IPv4 CIDR block of the VPC. It cannot be changed after the VPC is created. Deployments created before DPC-59974 that relied on the old default must set \"172.5.0.0/16\"; new deployments typically use \"10.0.0.0/16\". Not used when use_existing_vpc = true (subnets are carved from the existing VPC's own CIDR), but a valid value is still required."
 
+  validation {
+    condition     = can(cidrnetmask(var.cidr_block))
+    error_message = "cidr_block must be a valid IPv4 CIDR block, for example 10.0.0.0/16. Deployments created with the old default must set 172.5.0.0/16."
+  }
 }
 
 variable "name" {
