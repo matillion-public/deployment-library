@@ -171,7 +171,7 @@ spec:
         - name: AWS_REGION
           valueFrom:
             secretKeyRef:
-              name: {{ include "matillion-runner.fullname" . }}-aws-local
+              name: {{ include "matillion-runner.awsLocalSecretName" . }}
               key: aws-region
         # Both names, because the two AWS SDKs disagree about which one they
         # read: botocore honours either, but several older clients and the CLI's
@@ -179,17 +179,17 @@ spec:
         - name: AWS_DEFAULT_REGION
           valueFrom:
             secretKeyRef:
-              name: {{ include "matillion-runner.fullname" . }}-aws-local
+              name: {{ include "matillion-runner.awsLocalSecretName" . }}
               key: aws-region
         - name: AWS_ACCESS_KEY_ID
           valueFrom:
             secretKeyRef:
-              name: {{ include "matillion-runner.fullname" . }}-aws-local
+              name: {{ include "matillion-runner.awsLocalSecretName" . }}
               key: aws-access-key-id
         - name: AWS_SECRET_ACCESS_KEY
           valueFrom:
             secretKeyRef:
-              name: {{ include "matillion-runner.fullname" . }}-aws-local
+              name: {{ include "matillion-runner.awsLocalSecretName" . }}
               key: aws-secret-access-key
         {{- else if include "matillion-runner.aws.region" . }}
         # IRSA and the node profile hand over credentials but never a region, so
@@ -224,17 +224,17 @@ spec:
         - name: AZURE_CLIENT_ID
           valueFrom:
             secretKeyRef:
-              name: {{ include "matillion-runner.fullname" . }}-azure-sp
+              name: {{ include "matillion-runner.azureSpSecretName" . }}
               key: client-id
         - name: AZURE_CLIENT_SECRET
           valueFrom:
             secretKeyRef:
-              name: {{ include "matillion-runner.fullname" . }}-azure-sp
+              name: {{ include "matillion-runner.azureSpSecretName" . }}
               key: client-secret
         - name: AZURE_TENANT_ID
           valueFrom:
             secretKeyRef:
-              name: {{ include "matillion-runner.fullname" . }}-azure-sp
+              name: {{ include "matillion-runner.azureSpSecretName" . }}
               key: tenant-id
         {{- end }}
         {{- end }}

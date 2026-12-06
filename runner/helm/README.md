@@ -523,6 +523,54 @@ serviceAccount:
   roleArn: ""
 ```
 
+### Using Secrets created outside the chart
+
+The runner's OAuth credentials are covered in
+[OAuth credentials from a Secret you manage](#oauth-credentials-from-a-secret-you-manage).
+The two cloud credential Secrets the chart builds from values can also be
+Secrets you create in the release namespace before installing, which keeps the
+values out of the Helm release record and `helm get values`:
+
+| Value | Replaces | Keys the Secret must hold |
+|-------|----------|---------------------------|
+| `azure.servicePrincipal.existingSecret` | `azure.servicePrincipal.clientId`, `clientSecret`, `tenantId` (only when `servicePrincipal.enabled` is true) | `client-id`, `client-secret`, `tenant-id` |
+| `aws.local.existingSecret` | `aws.local.accessKeyId`, `secretAccessKey` (only when the credential source is `static`) | `aws-region`, `aws-access-key-id`, `aws-secret-access-key` |
+
+When one is set the chart renders no `<fullname>-azure-sp` or
+`<fullname>-aws-local` Secret respectively, skips the `required` checks for the
+values it replaces, and points the Deployment at the named Secret. The Secret
+must exist before the pods start; if it is missing the pod stays in
+`CreateContainerConfigError`.
+
+```bash
+# Azure service principal: add --set azure.servicePrincipal.existingSecret=matillion-runner-azure-credentials
+kubectl create secret generic matillion-runner-azure-credentials -n matillion \
+  --from-literal=client-id="$AZURE_CLIENT_ID" \
+  --from-literal=client-secret="$AZURE_CLIENT_SECRET" \
+  --from-literal=tenant-id="$AZURE_TENANT_ID"
+
+# AWS static keys: add --set aws.local.existingSecret=matillion-runner-aws-credentials
+kubectl create secret generic matillion-runner-aws-credentials -n matillion \
+  --from-literal=aws-region="$AWS_REGION" \
+  --from-literal=aws-access-key-id="$AWS_ACCESS_KEY_ID" \
+  --from-literal=aws-secret-access-key="$AWS_SECRET_ACCESS_KEY"
+```
+
+Notes:
+
+- Do not give the Secret the chart-owned name (`<fullname>-azure-sp` or
+  `<fullname>-aws-local`; `matillion-runner-azure-sp` and so on for the default
+  release name). When a release switches to `existingSecret`, Helm deletes the
+  chart-owned Secret, so a Secret with that name is either rejected when you
+  create it or deleted by the upgrade.
+- Switching an existing release removes the chart-owned Secret on that upgrade,
+  but earlier release revisions (Secrets `sh.helm.release.v1.<release>.v<N>`)
+  still hold the old values until they leave the revision history
+  (`--history-max`, default 10) or the credentials are rotated. Rotate the
+  credentials if that matters.
+- `--reuse-values` carries the old inline secret values into new revisions.
+  Remove them from your values when you switch.
+
 ### Optional Configuration
 
 | Parameter | Description | Default |
@@ -1073,6 +1121,7 @@ aws:
     secretAccessKey: "your-secret-access-key"
 # Note: serviceAccount.roleArn is not needed when using local credentials
 ```
+To keep the keys out of the values, see [Using Secrets created outside the chart](#using-secrets-created-outside-the-chart).
 
 #### Azure AKS with Workload Identity
 ```yaml
@@ -1091,6 +1140,7 @@ azure:
     clientSecret: "your-service-principal-secret"
     tenantId: "your-azure-tenant-id"
 ```
+To keep the secret out of the values, see [Using Secrets created outside the chart](#using-secrets-created-outside-the-chart).
 
 #### GCP GKE with Workload Identity
 ```yaml
@@ -1151,25 +1201,124 @@ ct install --charts ./runner
 
 ### Version Upgrades
 ```bash
-# Upgrade chart to new version
-helm upgrade matillion-runner ./runner \
-  --namespace matillion \
-  -f my-values.yaml
-
-# Upgrade with new image version (update in values file)
-# Edit my-values.yaml to change image.tag: "v2.1.1"
+# Upgrade the chart, keeping the image tag from your values file.
+# If you have pinned applicationImageTag (see Rollback), set it in
+# my-values.yaml first: this command drops values set with --set.
 helm upgrade matillion-runner ./runner \
   --namespace matillion \
   -f my-values.yaml
 
 # Check upgrade status
-helm status matillion-runner
+helm status matillion-runner --namespace matillion
 ```
 
-### Rollback
+The runner image is chosen in this order: `dpcAgent.dpcAgent.image.digest` if
+set, otherwise `applicationImageTag`, otherwise `dpcAgent.dpcAgent.image.tag`
+(`current` in the provided values files). To run a specific runner version, set
+`applicationImageTag`:
+
 ```bash
-# Rollback to previous version
-helm rollback matillion-runner 1
+helm upgrade matillion-runner ./runner \
+  --namespace matillion \
+  --reuse-values \
+  --set applicationImageTag=<runner version>
+```
+
+A digest set in your values file overrides `applicationImageTag`. If you pin by
+digest, change `dpcAgent.dpcAgent.image.digest` instead.
+
+### Rollback
+
+With the default tag `current`, `helm rollback` does not change the runner
+version. Every revision renders the same image, `...:current`, so Kubernetes
+sees no change to the Deployment, and any restart pulls `current` again
+(`imagePullPolicy: Always`), which is the new version.
+
+To go back to the previous runner version, pin it:
+
+```bash
+helm upgrade matillion-runner ./runner \
+  --namespace matillion \
+  --reuse-values \
+  --set applicationImageTag=<previous version>
+```
+
+Runner versions are published as image tags in the same registry as `current`
+(for example `12.258.0`). The version the runner is running is the `version`
+label of its version metric. Note it at install and whenever the runner
+updates:
+
+```bash
+kubectl port-forward -n matillion deployment/matillion-runner-app 8080:8080
+# in another terminal
+curl -s localhost:8080/actuator/prometheus | grep '^app_version'
+```
+
+If you didn't note it, list the published versions (no credentials needed) and
+pick the one before the version the runner is on now:
+
+```bash
+# AWS (public.ecr.aws/matillion/etl-agent)
+TOKEN=$(curl -s "https://public.ecr.aws/token/?scope=repository:matillion/etl-agent:pull" | jq -r .token)
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "https://public.ecr.aws/v2/matillion/etl-agent/tags/list?n=1000" | jq -r '.tags[]' | sort -V
+
+# Azure (matillion.azurecr.io/cloud-agent)
+TOKEN=$(curl -s "https://matillion.azurecr.io/oauth2/token?scope=repository:cloud-agent:pull&service=matillion.azurecr.io" | jq -r .access_token)
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "https://matillion.azurecr.io/v2/cloud-agent/tags/list?n=1000" | jq -r '.tags[]' | sort -V
+
+# GCP (europe-docker.pkg.dev/maia-492711/maia-runners/maia-runner)
+TOKEN=$(curl -s "https://europe-docker.pkg.dev/v2/token?scope=repository:maia-492711/maia-runners/maia-runner:pull&service=europe-docker.pkg.dev" | jq -r .token)
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "https://europe-docker.pkg.dev/v2/maia-492711/maia-runners/maia-runner/tags/list?n=1000" | jq -r '.tags[]' | sort -V
+```
+
+On the `current` track, the previous release is usually the next-lower version
+without a suffix. On `stable`, versions carry a patch suffix (for example
+`12.138.0-patch.3`) and change monthly, so the previous stable release is
+usually not the next-lower tag: note it when each monthly release arrives. If
+you keep the runner's metrics, the history of the version metric also shows the
+version it ran before.
+
+While `applicationImageTag` is set, the runner stays on that version: restarts
+and runner updates no longer pick up new releases on your track. Only the
+latest release and the one before it are supported (see Runner Release Tracks
+below), so remove the pin once a fixed release is out:
+
+```bash
+helm upgrade matillion-runner ./runner \
+  --namespace matillion \
+  --reuse-values \
+  --set applicationImageTag=
+```
+
+The pin is stored only in the release's values. An upgrade that passes
+`-f my-values.yaml` without `--reuse-values`, like the first command under
+Version Upgrades, or a `helm rollback` to a revision from before the pin,
+removes it and puts the runner back on your track. While pinned, also set
+`applicationImageTag` in `my-values.yaml`, and remove it there when you remove
+the pin.
+
+While a pin is set, `checks/run-check.sh` warns "Non-standard image tag". That
+is expected during a rollback, and it is also how to spot a pin that was never
+removed.
+
+If you pin by digest, set `dpcAgent.dpcAgent.image.digest` to the previous
+digest instead; `applicationImageTag` is ignored while a digest is set. The
+running digest is in the pod status:
+
+```bash
+kubectl get pods -n matillion -l app=matillion-runner-pods \
+  -o jsonpath='{.items[*].status.containerStatuses[*].imageID}'
+```
+
+`helm rollback` still reverts a configuration-only change (resources, replicas,
+environment variables). Without a revision number it returns to the previous
+revision:
+
+```bash
+helm rollback matillion-runner --namespace matillion
 ```
 
 ## Pre-Deployment Checks

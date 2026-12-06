@@ -219,7 +219,7 @@ This creates:
 use_existing_vpc    = true
 existing_vpc_id     = "vpc-0123456789abcdef0"
 use_existing_subnet = false
-cidr_block         = "10.0.0.0/16"  # Must match existing VPC CIDR
+cidr_block         = "10.0.0.0/16"  # Required but not used with an existing VPC
 region             = "us-east-1"
 ```
 
@@ -236,6 +236,7 @@ This creates:
 use_existing_vpc    = true
 existing_vpc_id     = "vpc-0123456789abcdef0"
 use_existing_subnet = true
+cidr_block          = "10.0.0.0/16"  # Required but not used with an existing VPC
 existing_subnet_ids = [
   "subnet-0a1b2c3d4e5f6g7h8",  # Private subnet in us-east-1a
   "subnet-1i2j3k4l5m6n7o8p9"   # Private subnet in us-east-1b

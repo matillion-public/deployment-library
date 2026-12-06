@@ -9,14 +9,19 @@ runner/helm/runner/local.yaml:generic-api-key:13
 runner/helm/runner/values-local.yaml:aws-access-token:72
 
 # Test file mock values — fake UUIDs and AWS example key from AWS docs
-runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:391
-runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:409
-runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:504
-runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:706
-runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:730
-runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:757
-runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:779
-runner/helm/checks/tests/test_cloud_credentials.sh:aws-access-token:655
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:489
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:507
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:602
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:1023
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:1066
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:1094
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:1145
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:1177
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:1213
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:1238
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:1265
+runner/helm/checks/tests/test_cloud_credentials.sh:generic-api-key:1287
+runner/helm/checks/tests/test_cloud_credentials.sh:aws-access-token:973
 runner/helm/runner/values-local.yaml:aws-access-token:75
 
 # Azure AKS readme — example/placeholder Azure AD application secrets

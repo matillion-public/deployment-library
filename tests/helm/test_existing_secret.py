@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""config.existingSecret — the runner's OAuth credentials from a Secret the
-customer manages (DPC-64049).
+"""existingSecret values: the runner's OAuth credentials (DPC-64049) and the
+cloud credentials (DPC-63340) from Secrets the customer manages.
 
 By default the chart builds <fullname>-config from config.oauthClientId and
 config.oauthClientSecret, so the credentials pass through Helm values and sit
 in the release record. With existingSecret set the chart creates no Secret and
 both places that read it (envFrom and the config volume) point at the named
 one instead, so a Secret synced from Azure Key Vault, Secrets Manager or Secret
-Manager is what the runner uses. Unset, the output must not change.
+Manager is what the runner uses. azure.servicePrincipal.existingSecret and
+aws.local.existingSecret do the same for <fullname>-azure-sp and
+<fullname>-aws-local. Unset, the output must not change.
 """
 import copy
 
 import pytest
 
+from test_credential_source import render_notes
 from test_script_execution import azure, gcp
 from test_shared_platform import base_values, find_kind, render, render_failure  # noqa: F401
 
@@ -152,3 +155,156 @@ class TestExistingSecret:
         documents = render(values)
         assert 'stale-secret' not in repr(documents)
         assert 'stale-id' not in repr(documents)
+
+
+FULLNAME = 'test-release-matillion-runner'
+CONFIG_SECRET = f'{FULLNAME}-config'
+AWS_LOCAL_SECRET = f'{FULLNAME}-aws-local'
+AZURE_SP_SECRET = f'{FULLNAME}-azure-sp'
+
+AWS_SECRET_KEYS = {
+    'AWS_REGION': 'aws-region',
+    'AWS_DEFAULT_REGION': 'aws-region',
+    'AWS_ACCESS_KEY_ID': 'aws-access-key-id',
+    'AWS_SECRET_ACCESS_KEY': 'aws-secret-access-key',
+}
+AZURE_SECRET_KEYS = {
+    'AZURE_CLIENT_ID': 'client-id',
+    'AZURE_CLIENT_SECRET': 'client-secret',
+    'AZURE_TENANT_ID': 'tenant-id',
+}
+
+
+def secrets(documents):
+    return {doc['metadata']['name']: doc for doc in documents if doc.get('kind') == 'Secret'}
+
+
+def runner_container(values):
+    return runner_pod_spec(render(values))['containers'][0]
+
+
+def container_secret_refs(container):
+    env_from = {source['secretRef']['name']
+                for source in container.get('envFrom', []) if 'secretRef' in source}
+    env = {entry['valueFrom']['secretKeyRef']['name']
+           for entry in container.get('env', [])
+           if 'secretKeyRef' in entry.get('valueFrom', {})}
+    return env_from | env
+
+
+def secret_key_refs(container):
+    """{env name: (secret name, key)} for env entries read from a Secret."""
+    return {entry['name']: (entry['valueFrom']['secretKeyRef']['name'],
+                            entry['valueFrom']['secretKeyRef']['key'])
+            for entry in container.get('env', [])
+            if 'secretKeyRef' in entry.get('valueFrom', {})}
+
+
+def static_aws(values):
+    values = copy.deepcopy(values)
+    values['serviceAccount'] = {'roleArn': ''}
+    values['aws'] = {'local': {'enabled': True, 'region': 'eu-west-1',
+                               'accessKeyId': 'AKIAEXAMPLE', 'secretAccessKey': 'secret'}}
+    return values
+
+
+def static_aws_existing_secret(values, name='ext-aws-local'):
+    values = copy.deepcopy(values)
+    values['serviceAccount'] = {'roleArn': ''}
+    values['aws'] = {'local': {'enabled': True, 'existingSecret': name}}
+    return values
+
+
+def azure_sp(values):
+    values = copy.deepcopy(values)
+    values['cloudProvider'] = 'azure'
+    values.pop('serviceAccount', None)
+    values['azure'] = {
+        'workloadIdentity': {'enabled': False},
+        'servicePrincipal': {'enabled': True, 'clientId': 'c', 'clientSecret': 's', 'tenantId': 't'},
+    }
+    return values
+
+
+def azure_sp_existing_secret(values, name='ext-azure-sp'):
+    values = azure_sp(values)
+    values['azure']['servicePrincipal'] = {'enabled': True, 'existingSecret': name}
+    return values
+
+
+class TestCloudSecretDefaultsUnchanged:
+    """With no existingSecret set the chart renders its own cloud Secrets as before."""
+
+    def test_aws_local_secret_rendered_and_referenced(self, base_values):
+        values = static_aws(base_values)
+        assert AWS_LOCAL_SECRET in secrets(render(values))
+        refs = secret_key_refs(runner_container(values))
+        assert {name: refs.get(name) for name in AWS_SECRET_KEYS} == {
+            name: (AWS_LOCAL_SECRET, key) for name, key in AWS_SECRET_KEYS.items()}
+
+    def test_azure_sp_secret_rendered_and_referenced(self, base_values):
+        values = azure_sp(base_values)
+        assert AZURE_SP_SECRET in secrets(render(values))
+        refs = secret_key_refs(runner_container(values))
+        assert {name: refs.get(name) for name in AZURE_SECRET_KEYS} == {
+            name: (AZURE_SP_SECRET, key) for name, key in AZURE_SECRET_KEYS.items()}
+
+
+class TestAwsLocalExistingSecret:
+
+    def test_no_chart_secret_and_env_reads_the_named_secret(self, base_values):
+        values = static_aws_existing_secret(base_values)
+        assert not [name for name in secrets(render(values)) if name.endswith('-aws-local')]
+        refs = secret_key_refs(runner_container(values))
+        assert {name: refs.get(name) for name in AWS_SECRET_KEYS} == {
+            name: ('ext-aws-local', key) for name, key in AWS_SECRET_KEYS.items()}
+
+    def test_notes_name_the_named_secret(self, base_values):
+        notes = render_notes(static_aws_existing_secret(base_values))
+        assert 'ext-aws-local secret' in notes
+        assert AWS_LOCAL_SECRET not in notes
+
+    def test_no_effect_outside_static(self, base_values):
+        values = copy.deepcopy(base_values)
+        values['aws'] = {'local': {'existingSecret': 'ext-aws-local'}}
+        refs = secret_key_refs(runner_container(values))
+        assert not set(AWS_SECRET_KEYS) & set(refs)
+        assert 'ext-aws-local' not in container_secret_refs(runner_container(values))
+
+
+class TestAzureSpExistingSecret:
+
+    def test_no_chart_secret_and_env_reads_the_named_secret(self, base_values):
+        values = azure_sp_existing_secret(base_values)
+        assert not [name for name in secrets(render(values)) if name.endswith('-azure-sp')]
+        refs = secret_key_refs(runner_container(values))
+        assert {name: refs.get(name) for name in AZURE_SECRET_KEYS} == {
+            name: ('ext-azure-sp', key) for name, key in AZURE_SECRET_KEYS.items()}
+
+    def test_no_effect_when_service_principal_disabled(self, base_values):
+        values = copy.deepcopy(base_values)
+        values['cloudProvider'] = 'azure'
+        values.pop('serviceAccount', None)
+        values['azure'] = {
+            'workloadIdentity': {'enabled': True, 'clientId': 'wi-client'},
+            'servicePrincipal': {'enabled': False, 'existingSecret': 'ext-azure-sp'},
+        }
+        container = runner_container(values)
+        assert 'AZURE_CLIENT_SECRET' not in {entry['name'] for entry in container.get('env', [])}
+        assert 'ext-azure-sp' not in container_secret_refs(container)
+
+
+class TestAllThreeIndependent:
+
+    def test_config_existing_secret_keeps_aws_local_secret(self, base_values):
+        values = with_existing_secret(static_aws(base_values))
+        assert AWS_LOCAL_SECRET in secrets(render(values))
+
+    def test_aws_local_existing_secret_keeps_config_secret(self, base_values):
+        assert CONFIG_SECRET in secrets(render(static_aws_existing_secret(base_values)))
+
+    def test_cloud_existing_secrets_keep_the_oauth_key_refs(self, base_values):
+        values = with_existing_secret(static_aws_existing_secret(base_values))
+        refs = secret_key_refs(runner_container(values))
+        assert refs['OAUTH_CLIENT_ID'] == (EXISTING, 'OAUTH_CLIENT_ID')
+        assert refs['AWS_ACCESS_KEY_ID'] == ('ext-aws-local', 'aws-access-key-id')
