@@ -98,15 +98,39 @@ runner/gcp/gke/README.md.
 {{- else }}
 
 WARNING: this runner has NO WORKLOAD IDENTITY. gcp.nodeIdentity.enabled=true, so
-the pod inherits the GKE node pool's service account from the metadata server
-instead of getting one of its own. Every pod on that node pool shares it, and
-its permissions are whatever the node pool was given — typically the default
-compute SA, which is both broader than the runner needs and missing the Secret
-Manager and GCS grants the runner does need.
+the pod uses whatever identity the node's metadata server gives it, shared with
+every pod on the node. That is the node pool's service account only on a node
+pool with Workload Identity off (--workload-metadata=GCE_METADATA). On a node
+pool with Workload Identity on, which includes every node pool runner/gcp/gke
+creates and every Autopilot cluster, the pod gets <project>.svc.id.goog instead.
+By default that identity has no roles: the runner connects, but Secret Manager
+and Cloud Storage return 403. The node pool also needs the cloud-platform scope,
+its service account the runner's roles, and, in a cluster that also has
+Workload Identity node pools, the runner pinned to it with nodeSelector. See
+runner/gcp/gke/README.md, "Node identity requirements". Both checks below look
+at one pod; run them against each pod if they can land on different node pools:
+kubectl get pods -n {{ .Release.Namespace }} -o wide lists the pods and their
+nodes, and pod/<name> in place of deploy/{{ include "matillion-runner.fullname" . }}-app targets one.
 
+  # 1. Which identity the pod has (informational, not proof)
   kubectl exec -n {{ .Release.Namespace }} deploy/{{ include "matillion-runner.fullname" . }}-app -- \
     curl -sH 'Metadata-Flavor: Google' \
     http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email
+  # expected: the node pool's service account, not <project>.svc.id.goog
+
+  # 2. Can it list secrets in the cluster's project? (prints only the HTTP status, never the token)
+  kubectl exec -n {{ .Release.Namespace }} deploy/{{ include "matillion-runner.fullname" . }}-app -- sh -c '
+    M=http://metadata.google.internal/computeMetadata/v1
+    T=$(curl -s -H "Metadata-Flavor: Google" $M/instance/service-accounts/default/token | sed -E "s/.*\"access_token\":\"([^\"]+)\".*/\1/")
+    P=$(curl -s -H "Metadata-Flavor: Google" $M/project/project-id)
+    curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer $T" \
+      "https://secretmanager.googleapis.com/v1/projects/$P/secrets?pageSize=1"'
+  # expected: 200. A 200 shows the identity can list secrets, not that it has
+  # every role the runner needs (reading secrets, Cloud Storage); see the README.
+  # A 403 usually means one of the requirements above is not met; it can also
+  # mean the Secret Manager API is off in the project.
+  # Any other code (401, 404, 000) means the token or project lookup failed, or
+  # the pod cannot reach Google's APIs: run step 1 and check the pod's egress.
 
 To move to per-workload identity, bind one after the fact — no reinstall needed:
 see runner/gcp/gke/README.md, "Binding an identity to a runner already installed".
@@ -160,7 +184,7 @@ the buckets used for staging and for EXTENSION_LIBRARY_LOCATION.
 {{- else if eq $credSource "static" }}
 
 NOTE: AWS credentials are long-lived access keys held in the
-{{ include "matillion-runner.fullname" . }}-aws-local secret. If these nodes carry an instance profile,
+{{ include "matillion-runner.awsLocalSecretName" . }} secret. If these nodes carry an instance profile,
 serviceAccount.credentialSource=node gives the same access with no stored secret.
 {{- end }}
 {{- if and (ne $credSource "irsa") .Values.serviceAccount.roleArn (not (hasPrefix "<" .Values.serviceAccount.roleArn)) }}

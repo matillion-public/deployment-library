@@ -14,6 +14,7 @@ mock_provider "aws" {
 
 variables {
   name                        = "t"
+  cidr_block                  = "10.0.0.0/16"
   region                      = "eu-west-1"
   tags                        = {}
   enable_sqs_pipeline_trigger = true

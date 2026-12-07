@@ -437,6 +437,79 @@ echo ""
 echo -e "${BOLD}── Cloud Credential Validation ─────────────────────────────${NC}"
 echo ""
 
+# Prints the Kubernetes subject a trust policy or federated credential must match.
+# Reads only the "sub" claim of the token's payload; nothing else from the token is printed.
+token_subject() {
+    local token_file="$1" payload sub
+    payload=$(cut -d. -f2 < "$token_file" 2>/dev/null | tr '_-' '/+')
+    while (( ${#payload} % 4 != 0 )); do
+        payload="${payload}="
+    done
+    sub=$(printf '%s' "$payload" | base64 -d 2>/dev/null | grep -o '"sub":"[^"]*"' | head -1)
+    sub="${sub#\"sub\":\"}"
+    sub="${sub%\"}"
+    if [[ "$sub" == system:serviceaccount:* ]]; then
+        printf '%s' "$sub"
+    elif [[ -r /var/run/secrets/kubernetes.io/serviceaccount/namespace ]]; then
+        printf 'system:serviceaccount:%s:<serviceaccount>' "$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)"
+    else
+        printf 'system:serviceaccount:<namespace>:<serviceaccount>'
+    fi
+}
+
+form_urlencode() {
+    local LC_ALL=C
+    local value="$1" out="" char i
+    for (( i = 0; i < ${#value}; i++ )); do
+        char="${value:i:1}"
+        case "$char" in
+            [A-Za-z0-9.~_-]) out+="$char" ;;
+            *) out+=$(printf '%%%02X' "'$char") ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# POSTs a form to $1 with the token read from file $3 as form field $2; remaining
+# arguments are name=value fields. The token never appears on a command line.
+# Sets TX_CODE (empty when neither curl nor wget exists) and TX_BODY (memory only).
+token_post() {
+    local url="$1" token_field="$2" token_file="$3"
+    shift 3
+    local field body_file wget_exit
+    TX_CODE=""
+    TX_BODY=""
+    if command -v curl >/dev/null 2>&1; then
+        local curl_args=()
+        for field in "$@"; do
+            curl_args+=(--data-urlencode "$field")
+        done
+        curl_args+=(--data-urlencode "${token_field}@${token_file}")
+        local tx_resp
+        tx_resp=$(curl -s --connect-timeout 5 --max-time 10 -w '\n%{http_code}' "${curl_args[@]}" "$url" 2>/dev/null || true)
+        TX_CODE="${tx_resp##*$'\n'}"
+        TX_BODY="${tx_resp%$'\n'*}"
+        [[ -z "$TX_CODE" ]] && TX_CODE="000"
+    elif command -v wget >/dev/null 2>&1; then
+        body_file=$(umask 077; mktemp "${TMPDIR:-/tmp}/mtln-check.XXXXXX") || { TX_CODE="000"; return; }
+        {
+            for field in "$@"; do
+                printf '%s=%s&' "${field%%=*}" "$(form_urlencode "${field#*=}")"
+            done
+            printf '%s=' "$token_field"
+            tr -d '\r\n' < "$token_file"
+        } > "$body_file"
+        wget -q -T 10 -O /dev/null --post-file="$body_file" "$url" 2>/dev/null
+        wget_exit=$?
+        rm -f "$body_file"
+        case "$wget_exit" in
+            0) TX_CODE="200" ;;
+            4|5) TX_CODE="000" ;;
+            *) TX_CODE="non-200 (wget)" ;;
+        esac
+    fi
+}
+
 CP="${CLOUD_PROVIDER:-}"
 case "$CP" in
     AWS)
@@ -453,10 +526,59 @@ case "$CP" in
                 detail "Check that the EKS IRSA OIDC provider is configured and the SA annotation is correct"
                 add_issue "FAIL" "AWS IRSA token file missing (${TOKEN_FILE})" \
                     "Verify the EKS IRSA OIDC provider is configured, the ServiceAccount has the correct annotation, and the mutating webhook is running"
+            elif [[ -n "$TOKEN_FILE" && -f "$TOKEN_FILE" && -n "$ROLE_ARN_ENV" ]]; then
+                if [[ -n "${AWS_REGION:-}" ]]; then
+                    STS_HOST="sts.${AWS_REGION}.amazonaws.com"
+                else
+                    STS_HOST="sts.amazonaws.com"
+                fi
+                token_post "https://${STS_HOST}/" WebIdentityToken "$TOKEN_FILE" \
+                    "Action=AssumeRoleWithWebIdentity" \
+                    "Version=2011-06-15" \
+                    "RoleArn=${ROLE_ARN_ENV}" \
+                    "RoleSessionName=matillion-runner-check" \
+                    "DurationSeconds=900"
+                # TX_BODY holds temporary credentials on 200: only the error <Code> is ever printed.
+                STS_ERROR_CODE=""
+                [[ "$TX_CODE" != "200" ]] && STS_ERROR_CODE=$(printf '%s' "$TX_BODY" | grep -o '<Code>[^<]*</Code>' | head -1 | sed 's/<[^>]*>//g')
+                unset TX_BODY
+
+                STS_REFUSED=false
+                case "$TX_CODE" in
+                    "")
+                        warn "AWS: no curl or wget available, cannot exchange the IRSA token"
+                        add_issue "WARN" "AWS IRSA token not exchanged (no curl or wget in the pod)" \
+                            "From a pod with the same ServiceAccount and the AWS CLI, run: aws sts assume-role-with-web-identity --role-arn ${ROLE_ARN_ENV} --role-session-name matillion-runner-check --web-identity-token file://${TOKEN_FILE}"
+                        ;;
+                    200)
+                        pass "AWS STS accepted the IRSA token (AssumeRoleWithWebIdentity HTTP 200)"
+                        ;;
+                    4??|"non-200 (wget)")
+                        fail "AWS STS refused the IRSA token (HTTP ${TX_CODE}${STS_ERROR_CODE:+ ${STS_ERROR_CODE}})"
+                        STS_REFUSED=true
+                        ;;
+                    *)
+                        warn "AWS STS not reachable from the pod (HTTP ${TX_CODE}), IRSA token not checked"
+                        add_issue "WARN" "AWS IRSA token not checked: STS unreachable (HTTP ${TX_CODE})" \
+                            "Allow egress to ${STS_HOST}:443 from the runner pod; the runner needs it too."
+                        ;;
+                esac
+                detail "AWS_ROLE_ARN: ${ROLE_ARN_ENV}"
+                detail "AWS_WEB_IDENTITY_TOKEN_FILE: ${TOKEN_FILE}"
+                detail "STS endpoint: ${STS_HOST}"
+                if [[ "$STS_REFUSED" == true ]]; then
+                    detail "AccessDenied: the role trust policy does not allow this subject or audience"
+                    detail "InvalidIdentityToken: the cluster's OIDC issuer is not registered as an IAM OIDC provider"
+                    detail "  in the role's account, or the token audience is not sts.amazonaws.com"
+                    detail "ExpiredTokenException: the projected token has expired"
+                    add_issue "FAIL" "AWS IRSA: STS refused the token (HTTP ${TX_CODE}${STS_ERROR_CODE:+ ${STS_ERROR_CODE}})" \
+                        "The trust policy of ${ROLE_ARN_ENV} must allow sts:AssumeRoleWithWebIdentity from the cluster's OIDC provider with sub = $(token_subject "$TOKEN_FILE") and aud = sts.amazonaws.com. For runner/aws/eks, set namespace and service_account_name to the names the chart renders and run terraform apply."
+                fi
             elif [[ -n "$TOKEN_FILE" && -f "$TOKEN_FILE" ]]; then
                 pass "AWS IRSA credentials present (token file exists)"
                 detail "AWS_ROLE_ARN: ${ROLE_ARN_ENV:-[not set]}"
                 detail "AWS_WEB_IDENTITY_TOKEN_FILE: ${TOKEN_FILE}"
+                detail "AWS_ROLE_ARN not set: token not exchanged"
             else
                 warn "AWS_ROLE_ARN set but AWS_WEB_IDENTITY_TOKEN_FILE not set"
                 detail "IRSA may be partially configured"
@@ -489,10 +611,51 @@ case "$CP" in
                 add_issue "FAIL" "Azure WI token file missing (${FED_TOKEN})" \
                     "Verify azure-workload-identity webhook is running, the ServiceAccount has label azure.workload.identity/use: \"true\" and the correct client-id annotation"
             elif [[ -n "$AZ_CLIENT" && -n "$AZ_TENANT" ]]; then
-                pass "Azure Workload Identity credentials present"
+                AZ_AUTH="${AZURE_AUTHORITY_HOST:-https://login.microsoftonline.com/}"
+                [[ "$AZ_AUTH" != */ ]] && AZ_AUTH="${AZ_AUTH}/"
+                AZ_AUTH_HOST="${AZ_AUTH#*://}"
+                AZ_AUTH_HOST="${AZ_AUTH_HOST%%/*}"
+                token_post "${AZ_AUTH}${AZ_TENANT}/oauth2/v2.0/token" client_assertion "$FED_TOKEN" \
+                    "grant_type=client_credentials" \
+                    "client_id=${AZ_CLIENT}" \
+                    "scope=https://management.azure.com/.default" \
+                    "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+                # TX_BODY holds an access token on 200, and error_description can echo claims of the
+                # presented assertion: only the AADSTS code is ever printed.
+                AZ_ERROR_CODE=""
+                [[ "$TX_CODE" != "200" ]] && AZ_ERROR_CODE=$(printf '%s' "$TX_BODY" | grep -o 'AADSTS[0-9]\+' | head -1)
+                unset TX_BODY
+
+                AZ_REFUSED=false
+                case "$TX_CODE" in
+                    "")
+                        warn "Azure: no curl or wget available, cannot exchange the federated token"
+                        add_issue "WARN" "Azure Workload Identity token not exchanged (no curl or wget in the pod)" \
+                            "From a pod with the same ServiceAccount and curl, POST the federated token as client_assertion to ${AZ_AUTH}${AZ_TENANT}/oauth2/v2.0/token (grant_type=client_credentials) and check for HTTP 200"
+                        ;;
+                    200)
+                        pass "Microsoft Entra accepted the federated token (HTTP 200)"
+                        ;;
+                    4??|"non-200 (wget)")
+                        fail "Microsoft Entra refused the federated token (HTTP ${TX_CODE}${AZ_ERROR_CODE:+ ${AZ_ERROR_CODE}})"
+                        AZ_REFUSED=true
+                        ;;
+                    *)
+                        warn "Microsoft Entra not reachable from the pod (HTTP ${TX_CODE}), federated token not checked"
+                        add_issue "WARN" "Azure Workload Identity token not checked: Entra unreachable (HTTP ${TX_CODE})" \
+                            "Allow egress to ${AZ_AUTH_HOST}:443 from the runner pod; the runner needs it too."
+                        ;;
+                esac
                 detail "AZURE_CLIENT_ID: ${AZ_CLIENT:0:4}...${AZ_CLIENT: -4}"
                 detail "AZURE_TENANT_ID: ${AZ_TENANT:0:4}...${AZ_TENANT: -4}"
                 detail "AZURE_FEDERATED_TOKEN_FILE: ${FED_TOKEN}"
+                if [[ "$AZ_REFUSED" == true ]]; then
+                    detail "AADSTS70021: no federated credential on the identity matches the token's issuer, subject and audience"
+                    detail "AADSTS700016: the client ID is not found in the tenant"
+                    detail "AADSTS700024: the token is outside its validity window"
+                    add_issue "FAIL" "Azure Workload Identity: Entra refused the token (HTTP ${TX_CODE}${AZ_ERROR_CODE:+ ${AZ_ERROR_CODE}})" \
+                        "The identity with client ID ${AZ_CLIENT} needs a federated credential with the cluster's OIDC issuer, subject $(token_subject "$FED_TOKEN") and audience api://AzureADTokenExchange."
+                fi
             else
                 warn "Azure WI token file exists but configuration is incomplete"
                 [[ -z "$AZ_CLIENT" ]] && detail "AZURE_CLIENT_ID: [NOT SET]"
@@ -537,7 +700,17 @@ case "$CP" in
         else
             GCP_EMAIL="${GCP_EMAIL%%$'\n'*}"
             info "GCP metadata service account (/email): ${GCP_EMAIL:-<empty>}"
-            if [[ "$GCP_TOKEN_CODE" == "200" ]]; then
+            if [[ "$GCP_TOKEN_CODE" == "200" && "$GCP_EMAIL" == *.svc.id.goog ]]; then
+                # The token is for the cluster's Workload Identity pool, not a Google service
+                # account: the KSA has no annotation and the node pool runs GKE_METADATA.
+                fail "GCP: the pod has the Workload Identity pool identity (${GCP_EMAIL}), which has no roles by default"
+                detail "This is the identity a pod gets on a Workload Identity (GKE_METADATA) node pool when its"
+                detail "Kubernetes service account has no Google service account. By default it has no roles, so"
+                detail "Secret Manager and GCS calls return 403. If you granted roles to it directly, check access"
+                detail "with the Secret Manager command in the chart's install notes."
+                add_issue "FAIL" "GCP: the pod has no Google service account (${GCP_EMAIL})" \
+                    "Bind one with Workload Identity (runner/gcp/gke/README.md, \"Binding an identity to a runner already installed\"), or, for node identity, run the runner on a node pool with Workload Identity off whose service account has the runner's roles (runner/gcp/gke/README.md, \"Node identity requirements\")."
+            elif [[ "$GCP_TOKEN_CODE" == "200" ]]; then
                 pass "GCP metadata server issued an access token (HTTP 200)"
             else
                 fail "GCP metadata server did not issue an access token (HTTP ${GCP_TOKEN_CODE})"
@@ -545,7 +718,7 @@ case "$CP" in
                 detail "Google service account does not list serviceAccount:<PROJECT>.svc.id.goog[<namespace>/<ksa>]"
                 detail "000 means the metadata server was unreachable"
                 add_issue "FAIL" "GCP Workload Identity: no access token from the metadata server (HTTP ${GCP_TOKEN_CODE})" \
-                    "Check the roles/iam.workloadIdentityUser binding on the Google service account: gcloud iam service-accounts get-iam-policy <gsa-email> must list serviceAccount:<PROJECT>.svc.id.goog[<namespace>/<ksa>]. Also check the node pool uses --workload-metadata=GKE_METADATA."
+                    "Check the roles/iam.workloadIdentityUser binding on the Google service account: gcloud iam service-accounts get-iam-policy <gsa-email> must list serviceAccount:<PROJECT>.svc.id.goog[<namespace>/<ksa>]. For Workload Identity, also check the node pool uses --workload-metadata=GKE_METADATA."
             fi
         fi
         ;;
