@@ -90,7 +90,9 @@ gcp:
     # render it. Either bind an identity (runner/gcp/gke/README.md, "Binding an
     # identity to a runner already installed") or, if the pod is deliberately
     # taking the node pool's service account, set gcp.nodeIdentity.enabled=true
-    # as well, so the choice is on the record.
+    # as well, so the choice is on the record. That only works on a node pool
+    # with Workload Identity off; see runner/gcp/gke/README.md, "Node identity
+    # requirements".
     serviceAccountEmail: "your-runner-sa@your-project.iam.gserviceaccount.com"
 
 # AWS configuration - disabled for GCP

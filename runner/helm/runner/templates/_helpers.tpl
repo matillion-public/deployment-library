@@ -128,6 +128,24 @@ naming it here makes the upgrade remove the Secret the runner then reads.
 {{- end }}
 
 {{/*
+Name of the Secret holding the Azure service principal keys client-id,
+client-secret and tenant-id. azure.servicePrincipal.existingSecret names a
+Secret created outside the chart; otherwise the chart renders "<fullname>-azure-sp".
+*/}}
+{{- define "matillion-runner.azureSpSecretName" -}}
+{{- .Values.azure.servicePrincipal.existingSecret | default (printf "%s-azure-sp" (include "matillion-runner.fullname" .)) -}}
+{{- end }}
+
+{{/*
+Name of the Secret holding the AWS static keys aws-region, aws-access-key-id
+and aws-secret-access-key. aws.local.existingSecret names a Secret created
+outside the chart; otherwise the chart renders "<fullname>-aws-local".
+*/}}
+{{- define "matillion-runner.awsLocalSecretName" -}}
+{{- .Values.aws.local.existingSecret | default (printf "%s-aws-local" (include "matillion-runner.fullname" .)) -}}
+{{- end }}
+
+{{/*
 Resolve where the pods get their AWS credentials. One of:
 
   irsa    annotate the SA with eks.amazonaws.com/role-arn and let the EKS pod
@@ -301,7 +319,7 @@ explicitly, so `helm get values` always says which identity the pod is using.
 {{- define "matillion-runner.validateCloudIdentity" -}}
 {{- $provider := include "matillion-runner.cloudProvider" . }}
 {{- if and (eq $provider "gcp") (not .Values.gcp.workloadIdentity.enabled) (not .Values.gcp.nodeIdentity.enabled) }}
-{{- fail "gcp.workloadIdentity.enabled is false, so the runner's ServiceAccount gets no iam.gke.io/gcp-service-account annotation and the pod has no GCP identity: every call to Secret Manager, GCS and the Matillion control plane's GCP-backed features fails at runtime, after a successful install. Either set gcp.workloadIdentity.serviceAccountEmail (terraform output -raw runner_workload_sa_email) and leave gcp.workloadIdentity.enabled true, or, if the pod is deliberately inheriting the GKE node pool's service account via the metadata server, set gcp.nodeIdentity.enabled=true to say so. See runner/gcp/gke/README.md, 'Identity is not optional'." }}
+{{- fail "gcp.workloadIdentity.enabled is false, so the runner's ServiceAccount gets no iam.gke.io/gcp-service-account annotation and the pod has no GCP identity: every call to Secret Manager, GCS and the Matillion control plane's GCP-backed features fails at runtime, after a successful install. Either set gcp.workloadIdentity.serviceAccountEmail (terraform output -raw runner_workload_sa_email) and leave gcp.workloadIdentity.enabled true, or, if the pod deliberately uses the GKE node pool's service account (only possible on a node pool with Workload Identity off, whose service account has the runner's roles; see runner/gcp/gke/README.md, 'Node identity requirements'), set gcp.nodeIdentity.enabled=true to say so. See runner/gcp/gke/README.md, 'Identity is not optional'." }}
 {{- end }}
 {{- if and (eq $provider "azure") (not .Values.azure.workloadIdentity.enabled) (not .Values.azure.servicePrincipal.enabled) (not .Values.azure.nodeIdentity.enabled) }}
 {{- fail "azure.workloadIdentity.enabled is false and azure.servicePrincipal.enabled is false, so the runner's ServiceAccount gets no azure.workload.identity/client-id annotation and the pod has no Azure identity: every call to Key Vault, Storage and the Matillion control plane's Azure-backed features fails at runtime, after a successful install. Either set azure.workloadIdentity.clientId and leave azure.workloadIdentity.enabled true, or enable azure.servicePrincipal, or, if the pod is deliberately inheriting the AKS node pool's kubelet managed identity via IMDS, set azure.nodeIdentity.enabled=true to say so. See runner/helm/README.md, 'Cloud Provider Specific'." }}

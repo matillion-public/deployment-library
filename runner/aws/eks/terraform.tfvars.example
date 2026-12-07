@@ -21,8 +21,9 @@ use_existing_subnet = false           # Set to true to use existing subnets
 existing_subnet_ids = []              # Private subnet IDs (required if use_existing_subnet = true)
                                       # Example: ["subnet-abc123", "subnet-def456"]
 
-# CIDR block for VPC (used when creating new VPC or subnets)
-cidr_block = "10.0.0.0/16"          # Default creates:
+# CIDR block for the VPC. Required. Cannot be changed after the VPC is created.
+# Deployments created before DPC-59974 that never set cidr_block must use "172.5.0.0/16".
+cidr_block = "10.0.0.0/16"          # 10.0.0.0/16 creates:
                                       # - Public: 10.0.0.0/24, 10.0.1.0/24
                                       # - Private: 10.0.2.0/24, 10.0.3.0/24
 
@@ -94,7 +95,7 @@ script_runner_service_account_name = "matillion-runner-script-runner-sa"
 # use_existing_vpc      = true
 # existing_vpc_id       = "vpc-0123456789abcdef0"
 # use_existing_subnet   = false
-# cidr_block           = "10.0.0.0/16"  # Must match VPC CIDR
+# cidr_block           = "10.0.0.0/16"  # Required but not used with an existing VPC
 # region               = "us-east-1"
 
 # Example 3: Use existing VPC and existing private subnets (for Fargate)
@@ -106,4 +107,5 @@ script_runner_service_account_name = "matillion-runner-script-runner-sa"
 #   "subnet-0a1b2c3d4e5f6g7h8",  # Private subnet in us-east-1a
 #   "subnet-1i2j3k4l5m6n7o8p9"   # Private subnet in us-east-1b
 # ]
+# cidr_block           = "10.0.0.0/16"  # Required but not used with an existing VPC
 # region               = "us-east-1"

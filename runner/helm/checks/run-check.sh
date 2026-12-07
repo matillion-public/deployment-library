@@ -652,7 +652,9 @@ if [[ -n "$SA_NAME" ]]; then
                     c_info "GCP Workload Identity configured: ${GCP_SA}"
                 elif [[ "$POD_CLOUD_PROVIDER" == "GCP" ]]; then
                     c_info "GCP: no Workload Identity annotation on ServiceAccount ${SA_NAME}"
-                    detail "The pod uses the node pool's service account (gcp.nodeIdentity.enabled=true)"
+                    detail "Node identity (gcp.nodeIdentity.enabled=true): the pod gets the node pool's service account only on a node pool with Workload Identity off (GCE_METADATA)"
+                    detail "On a node pool with Workload Identity on, it gets <project>.svc.id.goog, which has no roles by default, and Secret Manager and GCS return 403"
+                    detail "See runner/gcp/gke/README.md, Node identity requirements"
                     detail "For Workload Identity, set gcp.workloadIdentity.enabled=true and gcp.workloadIdentity.serviceAccountEmail"
                     detail "See runner/gcp/gke/README.md, Binding an identity to a runner already installed"
                 fi
