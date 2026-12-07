@@ -121,7 +121,7 @@ authorized_ip_ranges  = ["203.0.113.10/32"]  # Replace with your own CIDR blocks
 # Networking Configuration
 use_existing_vpc      = false
 existing_vpc_id       = ""
-cidr_block           = "10.0.0.0/16"
+cidr_block           = "10.0.0.0/16"  # Required. Use "172.5.0.0/16" for deployments created before DPC-59974 that never set it
 use_existing_subnet   = false
 existing_subnet_ids   = []
 
@@ -278,6 +278,7 @@ authorized_ip_ranges  = ["10.0.0.0/8", "172.16.0.0/12"]
 use_existing_vpc      = true
 existing_vpc_id       = "vpc-12345678"
 use_existing_subnet   = true
+cidr_block            = "10.0.0.0/16"  # Required but not used with an existing VPC
 
 # CRITICAL: These MUST be private subnets with NAT gateway access for Fargate
 existing_subnet_ids   = [
@@ -314,7 +315,7 @@ aws ec2 describe-route-tables --route-table-ids $ROUTE_TABLE_ID \
 use_existing_vpc      = true
 existing_vpc_id       = "vpc-12345678"
 use_existing_subnet   = false
-cidr_block           = "10.0.0.0/16"  # Should match existing VPC CIDR
+cidr_block           = "10.0.0.0/16"  # Required but not used: subnets are carved from the existing VPC's CIDR
 
 # Terraform will create within the existing VPC:
 # - 2 public subnets with Internet Gateway access
@@ -350,17 +351,27 @@ VPC (10.0.0.0/16)
 └── Private Subnet 2 (10.0.3.0/24) → NAT Gateway 2 (for Fargate)
 ```
 
-#### Upgrading deployments that used the default `cidr_block`
+#### Upgrading deployments that did not set `cidr_block`
 
-The default `cidr_block` changed from `172.5.0.0/16` to `10.0.0.0/16`. `172.5.0.0/16` is not RFC 1918 private address space.
+`cidr_block` has no default. Releases before DPC-59974 defaulted it to `172.5.0.0/16`, DPC-59974 changed the default to `10.0.0.0/16`, and this release removes the default.
 
-A VPC CIDR cannot be changed in place. A deployment with `use_existing_vpc = false` that relied on the old default has `172.5.0.0/16` in state, and applying with the new default plans a VPC replacement that destroys the whole deployment. Before upgrading, set the old value explicitly:
+A deployment that never set `cidr_block` now fails at plan with `Error: No value for required variable` for `cidr_block`. Nothing is created, changed or destroyed.
+
+A deployment with `use_existing_vpc = false` must set the value its VPC was created with. For deployments created before DPC-59974 that is the old default:
 
 ```hcl
 cidr_block = "172.5.0.0/16"
 ```
 
-Confirm `terraform plan` shows no change to `aws_vpc` before applying. Deployments that already set `cidr_block`, and deployments with `use_existing_vpc = true` (the VPC is not managed by this configuration), are unaffected.
+A deployment created on a release with the `10.0.0.0/16` default sets `cidr_block = "10.0.0.0/16"`. If unsure, read the `cidr_block` field of the VPC in state:
+
+```bash
+terraform state show 'module.deployment.aws_vpc.main_vpc[0]'
+```
+
+Confirm `terraform plan` shows no change to `aws_vpc` before applying. A VPC CIDR cannot be changed in place, so setting a different value replaces the VPC and everything in it.
+
+Deployments with `use_existing_vpc = true` also get the error, because the input is required in both modes, but the value is not used. Set any valid CIDR block, conventionally the existing VPC's CIDR.
 
 `10.0.0.0/16` is a common VPC range. For a new deployment that will be peered or attached to a Transit Gateway, set `cidr_block` to a range that does not overlap the networks it connects to.
 
@@ -833,11 +844,11 @@ kubectl patch deployment cluster-autoscaler \
 
 #### Rolling Updates
 ```bash
-# Update runner image
+# Run a specific runner version
 helm upgrade matillion-runner . \
   --namespace matillion \
-  --set dpcAgent.dpcAgent.image.tag="v2.0.0" \
-  --reuse-values
+  --reuse-values \
+  --set applicationImageTag=<runner version>
 
 # Monitor rollout
 kubectl rollout status deployment/matillion-runner-app -n matillion
@@ -847,13 +858,13 @@ kubectl rollout history deployment/matillion-runner-app -n matillion
 ```
 
 #### Rollback Operations
-```bash
-# Rollback to previous version
-kubectl rollout undo deployment/matillion-runner-app -n matillion
 
-# Rollback to specific revision
-kubectl rollout undo deployment/matillion-runner-app -n matillion --to-revision=2
-```
+`kubectl rollout undo` and `helm rollback` can't undo a runner update while the
+image tag is `current` or `stable`: every revision uses the same tag, so the
+pods pull the new version again. To go back to the previous runner version, pin
+it with `applicationImageTag` as described under "Rollback" in
+`runner/helm/README.md`, which also covers finding the previous version and
+removing the pin.
 
 ### Troubleshooting
 

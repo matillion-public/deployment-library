@@ -19,6 +19,7 @@ Regenerate deliberately, never to make a red test green:
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -462,3 +463,71 @@ class TestAwsRegion:
                                                'serviceAccountEmail': 'sa@p.iam.gserviceaccount.com'}}}
         names = set(plain_env(render(values)))
         assert not names & {'AWS_REGION', 'AWS_DEFAULT_REGION'}
+
+
+class TestGcpNodeIdentityGuidance:
+    """DPC-63742: on a node pool with Workload Identity on (GKE_METADATA), a pod
+    without the annotation gets <project>.svc.id.goog, not the node pool's
+    service account, and that identity has no roles by default. The notes and
+    the README section they cite must say so, and give a check that proves
+    access rather than just printing an email."""
+
+    README = 'runner/gcp/gke/README.md'
+    SECTION = 'Node identity requirements'
+
+    @pytest.fixture
+    def node_identity_notes(self, base_values):
+        return render_notes({**base_values, 'cloudProvider': 'gcp',
+                             'gcp': {'workloadIdentity': {'enabled': False},
+                                     'nodeIdentity': {'enabled': True}}})
+
+    def test_notes_say_node_identity_needs_workload_identity_off(self, node_identity_notes):
+        assert 'GCE_METADATA' in node_identity_notes
+        assert '<project>.svc.id.goog' in node_identity_notes
+        assert self.SECTION in node_identity_notes
+
+    def test_notes_give_a_secret_manager_check_that_prints_only_the_status(self, node_identity_notes):
+        assert 'secretmanager.googleapis.com/v1/projects/$P/secrets?pageSize=1' in node_identity_notes
+        assert '-o /dev/null -w "%{http_code}\\n"' in node_identity_notes
+
+    def test_workload_identity_notes_do_not_carry_the_node_identity_warning(self, base_values):
+        notes = render_notes({**base_values, 'cloudProvider': 'gcp',
+                              'gcp': {'workloadIdentity': {
+                                  'enabled': True,
+                                  'serviceAccountEmail': 'sa@p.iam.gserviceaccount.com'}}})
+        assert 'NO WORKLOAD IDENTITY' not in notes
+        assert self.SECTION not in notes
+
+    def test_the_cited_readme_section_exists(self):
+        """The notes, the fail message, run-check.sh, the values comments and the
+        setup wizard all send people to this heading."""
+        with open(self.README) as f:
+            assert f'#### {self.SECTION}\n' in f.read()
+
+    @staticmethod
+    def anchors(path):
+        """GitHub-style heading anchors, as in test_script_runner_scaling.py."""
+        out = set()
+        for line in open(path):
+            m = re.match(r'#+\s+(.*)', line)
+            if m:
+                slug = re.sub(r'[^\w\- ]', '', m.group(1).strip().lower())
+                out.add(slug.replace(' ', '-'))
+        return out
+
+    def test_links_in_the_identity_section_resolve(self):
+        text = open(self.README).read()
+        start = text.index('### Identity is not optional')
+        end = text.index('### Binding an identity to a runner already installed')
+        links = re.findall(r'\]\(#([^)]+)\)', text[start:end])
+        assert 'node-identity-requirements' in links
+        assert 'pre-creating-the-runner-secret-creator-role' in links
+        for anchor in links:
+            assert anchor in self.anchors(self.README), f'#{anchor} is not a heading'
+
+    def test_fail_message_points_to_the_requirements(self, base_values):
+        message = render_failure({**base_values, 'cloudProvider': 'gcp',
+                                  'gcp': {'workloadIdentity': {'enabled': False},
+                                          'nodeIdentity': {'enabled': False}}})
+        assert self.SECTION in message
+        assert 'gcp.nodeIdentity.enabled=true' in message

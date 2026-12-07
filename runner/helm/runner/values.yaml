@@ -1,6 +1,9 @@
 ---
-# Optional: Override image tags. These take precedence over nested values.
+# Optional: Override the runner image tag. Takes precedence over
+# dpcAgent.dpcAgent.image.tag, and is ignored when dpcAgent.dpcAgent.image.digest is set.
 # Useful for CI/CD pipelines: helm upgrade --set applicationImageTag=v1.2.3
+# Also how to roll back the runner: set it to the previous version. See "Rollback"
+# in runner/helm/README.md. While set, the runner no longer follows its release track.
 applicationImageTag: ""
 
 # Agent t-shirt size. Drives dpcAgent.dpcAgent.resources via the runnerSizes map below.
@@ -339,11 +342,14 @@ gcp:
     # Get this value from Terraform output: runner_workload_sa_email
     serviceAccountEmail: ""  # e.g. my-sa@my-project.iam.gserviceaccount.com
   # The one sanctioned way to install on GCP without Workload Identity: the pod
-  # inherits the GKE node pool's service account from the metadata server. Only
-  # works on a node pool with the GKE metadata server disabled, and gives every
-  # pod on the node the same identity — so it is an explicit choice, not a
-  # default. With both this and workloadIdentity off, rendering fails rather
-  # than producing a runner with no identity at all (DPC-55764).
+  # uses the GKE node pool's service account from the metadata server. Only
+  # works on a node pool with Workload Identity off (GCE_METADATA) whose service
+  # account has the runner's roles; on a node pool with Workload Identity on, the
+  # pod gets <project>.svc.id.goog, which has no roles by default (see
+  # runner/gcp/gke/README.md, "Node identity requirements"). It gives every pod
+  # on the node the same identity, so it is an explicit choice, not a default.
+  # With both this and workloadIdentity off, rendering fails rather than
+  # producing a runner with no identity at all (DPC-55764).
   nodeIdentity:
     enabled: false
 
@@ -375,6 +381,14 @@ aws:
     region: ""      # AWS Region (required when local.enabled is true)
     accessKeyId: "" # AWS Access Key ID (required when local.enabled is true)
     secretAccessKey: "" # AWS Secret Access Key (required when local.enabled is true)
+    # Name of a Secret in the release namespace with keys aws-region,
+    # aws-access-key-id and aws-secret-access-key. Applies only when the
+    # credential source is static. When set, the chart renders no
+    # <fullname>-aws-local Secret and ignores accessKeyId and secretAccessKey.
+    # Must not be named <fullname>-aws-local. aws.local.region (or aws.region)
+    # is still read for the non-secret AWS_REGION/AWS_DEFAULT_REGION path, but
+    # the static path takes AWS_REGION from the Secret's aws-region key.
+    existingSecret: ""
 
 # Azure-specific configuration
 azure:
@@ -393,6 +407,11 @@ azure:
     clientId: ""    # Azure Service Principal Client ID
     clientSecret: "" # Azure Service Principal Client Secret
     tenantId: ""    # Azure Tenant ID
+    # Name of a Secret in the release namespace with keys client-id,
+    # client-secret and tenant-id. Applies only when enabled is true. When set,
+    # the chart renders no <fullname>-azure-sp Secret and ignores clientId,
+    # clientSecret and tenantId. Must not be named <fullname>-azure-sp.
+    existingSecret: ""
   # Azure's equivalent of gcp.nodeIdentity: the pod inherits the AKS node pool's
   # kubelet managed identity over IMDS. Same trade-off — node-wide rather than
   # per-workload — and the same rule: with workloadIdentity, servicePrincipal

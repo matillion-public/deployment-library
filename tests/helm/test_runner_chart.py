@@ -140,6 +140,36 @@ class TestRunnerChart:
         assert main_container['name'].endswith('-pods')
         assert main_container['image'] == 'nginx:latest'
 
+    def test_application_image_tag_overrides_values_tag(self, base_values):
+        """Test that applicationImageTag takes precedence over dpcAgent.dpcAgent.image.tag"""
+        base_values['applicationImageTag'] = '12.258.0'
+        documents = self.helm_template(base_values)
+        deployment = self.find_document_by_kind(documents, 'Deployment')
+
+        main_container = deployment['spec']['template']['spec']['containers'][0]
+        assert main_container['image'] == 'nginx:12.258.0'
+
+    def test_digest_overrides_application_image_tag(self, base_values):
+        """Test that dpcAgent.dpcAgent.image.digest takes precedence over applicationImageTag"""
+        digest = 'sha256:' + 'a' * 64
+        base_values['applicationImageTag'] = '12.258.0'
+        base_values['dpcAgent']['dpcAgent']['image']['digest'] = digest
+        documents = self.helm_template(base_values)
+        deployment = self.find_document_by_kind(documents, 'Deployment')
+
+        main_container = deployment['spec']['template']['spec']['containers'][0]
+        assert main_container['image'] == f'nginx@{digest}'
+        assert '12.258.0' not in main_container['image']
+
+    def test_empty_application_image_tag_uses_values_tag(self, base_values):
+        """Test that an empty applicationImageTag falls through to dpcAgent.dpcAgent.image.tag"""
+        base_values['applicationImageTag'] = ''
+        documents = self.helm_template(base_values)
+        deployment = self.find_document_by_kind(documents, 'Deployment')
+
+        main_container = deployment['spec']['template']['spec']['containers'][0]
+        assert main_container['image'] == 'nginx:latest'
+
     def test_runner_exposes_metrics_port(self, base_values):
         """Test that the runner container exposes the metrics port directly"""
         documents = self.helm_template(base_values)
