@@ -268,6 +268,10 @@ resource "azurerm_container_app" "app" {
   template {
     min_replicas = var.replica_count
     max_replicas = var.replica_count
+    # On SIGTERM the runner stops taking work and drains its running tasks.
+    # Without this, Azure kills the container after its 30-second default.
+    # 600 is the most Container Apps allows.
+    termination_grace_period_seconds = 600
 
     container {
       name   = var.name
