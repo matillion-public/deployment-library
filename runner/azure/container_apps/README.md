@@ -260,6 +260,25 @@ Container Sizing.
 - Raising `workload_profile_max_count` is an in-place update of the Container
   App Environment and can add instances, which adds cost.
 
+### Upgrading: termination grace period
+
+The runner Container App now sets `termination_grace_period_seconds = 600`, the
+most Container Apps allows. When a replica is stopped (for example by a new
+revision, a revision restart, lowering `replica_count`, or Azure moving the
+replica during platform maintenance), the runner stops taking new work and has
+up to 600 seconds to finish the tasks it is running.
+Tasks still running after that fail. Earlier versions set no grace period, so
+Azure stopped the container after its 30-second default.
+
+For pipelines with long-running tasks, the [AKS deployment](../aks/) lets the
+runner drain for up to 12 hours.
+
+- The next plan updates `module.container_apps.azurerm_container_app.app` in
+  place. Nothing is replaced or destroyed.
+- The apply creates a new revision. Once it is ready, the old revision's
+  replicas are stopped under the old 30-second limit. Apply when no pipelines
+  are running on the runner.
+
 ## Networking Requirements
 
 ### Container Apps Subnet Restrictions
@@ -724,6 +743,7 @@ ContainerAppSystemLogs_CL
 - **No Auto-scaling**: Container Apps in this deployment uses a fixed replica count. Auto-scaling is a Kubernetes/AKS feature.
 - **Single Container**: No sidecar support (unlike AKS). Metrics sidecar not available.
 - **Subnet Restrictions**: Infrastructure subnet must be /23 or larger, delegated to `Microsoft.App/environments`, and dedicated (not shared).
+- **Shutdown Drain Limit**: When a replica stops, the runner has 600 seconds (the Container Apps maximum) to finish running tasks. Tasks still running after that fail.
 
 For auto-scaling, sidecar support, and advanced networking, consider the [AKS deployment](../aks/) instead.
 
