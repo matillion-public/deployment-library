@@ -122,13 +122,7 @@ jq '.Statement |= .[:12]' deploy-policy.json > deploy-policy-1.json
 jq '.Statement |= .[12:]' deploy-policy.json > deploy-policy-2.json
 ```
 
-The policy's EC2 statements require the tag `matillion:deployment-id` with the value `<NAME>` on every resource. This configuration does not set that tag yet (DPC-61601), so set it through `tags`:
-
-```hcl
-tags = {
-  "matillion:deployment-id" = "<NAME>"
-}
-```
+The policy's EC2 statements require the tag `matillion:deployment-id` with the value `<NAME>` on every resource. The configuration sets that tag itself from `name`, so you do not need to add it to `tags`.
 
 The policy covers a deployment with the default inputs, except the authentication failure metric filter on the runner task log group. That filter is always created and needs `logs:PutMetricFilter`, `logs:DeleteMetricFilter` and `logs:DescribeMetricFilters`, which the policy does not include. Grant them in a separate policy.
 
